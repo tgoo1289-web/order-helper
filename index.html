@@ -1869,7 +1869,10 @@ document.getElementById("modalCopyBtn").onclick = async () => {
 // 여기 매핑(cost_tool_map.js)에서 원가툴 기준 이름·셀·단위로 옮겨 적는다.
 function costToolUnitHint(it) {
   const map = COST_TOOL_CELLS[it.group + "|" + it.name];
-  return map ? map[2] : "";
+  if (!map) return "";
+  const unit = String(map[2] || "").trim();
+  // 원가툴에 단위가 숫자만 적힌 칸(예: '1')은 힌트로 쓸 수 없으니 표시하지 않는다
+  return /^[0-9.,]+$/.test(unit) ? "" : unit;
 }
 
 // 구형 Safari(iOS 13)에서도 동작하도록 FileReader 대체 경로를 둔다
