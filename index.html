@@ -285,6 +285,20 @@
     color: var(--sub);
     margin-top: 2px;
   }
+  /* 재고조사: 원가툴 기준 단위 힌트 */
+  .item-unit-hint {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: var(--primary-weak);
+    color: var(--primary);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: -0.2px;
+    vertical-align: 1px;
+    white-space: nowrap;
+  }
   .controls {
     display: flex;
     align-items: center;
@@ -870,8 +884,9 @@
   <button class="btn-reset" id="btnReset">초기화</button>
   <button class="btn-group-copy" id="btnCopyGroup">이 거래처만 복사 (0)</button>
   <button class="btn-copy-all" id="btnCopyAll">카톡 복사 (0)</button>
-  <button class="btn-sheet-main" id="btnSheetMain">📊 시트로 저장 (0)</button>
+  <button class="btn-sheet-main" id="btnSheetMain">📥 원가툴 엑셀 채우기 (0)</button>
 </div>
+<input type="file" id="costToolFile" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden />
 
 <!-- 미리보기 모달 -->
 <div class="modal-backdrop" id="previewModal">
@@ -976,6 +991,16 @@
 </div>
 
 <div class="toast" id="toast"></div>
+
+<!-- 원가툴 엑셀 무손상 패치: 저장소 파일 우선, 없으면 CDN 한 번 더 시도 -->
+<script src="jszip.min.js"></script>
+<script>
+  if (typeof JSZip === "undefined") {
+    document.write('<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"><\/script>');
+  }
+</script>
+<script src="cost_tool_map.js"></script>
+<script src="xlsx_patch.js"></script>
 
 <script>
 const DEFAULT_ITEMS = [
@@ -1495,7 +1520,8 @@ function renderList() {
 
       const info = document.createElement("div");
       info.className = "item-info";
-      info.innerHTML = `<div class="item-name">${it.name}</div>` +
+      const unitHint = isStock() ? costToolUnitHint(it) : "";
+      info.innerHTML = `<div class="item-name">${it.name}${unitHint ? `<span class="item-unit-hint">기준 ${unitHint}</span>` : ""}</div>` +
         (it.vendor && it.vendor !== it.group ? `<div class="item-vendor">${it.vendor}</div>` : "");
 
       const controls = document.createElement("div");
@@ -1707,7 +1733,7 @@ function renderTaskBottom() {
 function renderBottom() {
   const count = items.filter(it => getEntry(it.id).qty > 0).length;
   document.getElementById("btnCopyAll").textContent = `카톡 복사 (${count})`;
-  document.getElementById("btnSheetMain").textContent = `📊 시트로 저장 (${count})`;
+  document.getElementById("btnSheetMain").textContent = `📥 원가툴 엑셀 채우기 (${count})`;
 
   const groupBtn = document.getElementById("btnCopyGroup");
   const groupCount = activeGroup === "전체" ? 0
@@ -1838,51 +1864,104 @@ document.getElementById("modalCopyBtn").onclick = async () => {
   await copyText(txt);
 };
 
-// ── 공유 시트로 저장 ────────────────────────────────
-function buildSheetRows() {
-  return items
-    .filter((it) => getEntry(it.id).qty > 0)
-    .map((it) => {
-      const { qty, unit } = getEntry(it.id);
-      return { vendor: it.vendor || it.group, name: it.name, qty, unit };
-    });
+// ── 원가툴 엑셀 채우기 (재고조사 모드 전용) ────────────────────────
+// 품목 표기·발주처가 원가툴과 달라도 발주 탭 목록은 그대로 두고,
+// 여기 매핑(cost_tool_map.js)에서 원가툴 기준 이름·셀·단위로 옮겨 적는다.
+function costToolUnitHint(it) {
+  const map = COST_TOOL_CELLS[it.group + "|" + it.name];
+  return map ? map[2] : "";
 }
 
-async function sendToSheet() {
-  if (!isStock()) return; // 시트 저장은 재고조사 모드 전용
-  const rows = buildSheetRows();
-  if (!rows.length) {
-    showToast("먼저 재고 수량을 1개 이상 입력해 주세요");
-    return;
-  }
-  if (!/\/exec$/.test(SHEET_ENDPOINT)) {
-    showToast("시트 주소가 아직 연결되지 않았어요");
-    return;
-  }
+// 구형 Safari(iOS 13)에서도 동작하도록 FileReader 대체 경로를 둔다
+function readFileBuffer(file) {
+  if (file.arrayBuffer) return file.arrayBuffer();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error || new Error("파일을 읽지 못했습니다."));
+    reader.readAsArrayBuffer(file);
+  });
+}
 
+function costToolFileName() {
+  return `AJL_진작잠실점_원가툴_재고반영_${dateKey()}.xlsx`;
+}
+
+// <a download> 방식 — 모바일 Safari/Chrome 모두 '다운로드' 폴더로 저장된다
+function saveXlsxFile(bytes, filename) {
+  const blob = new Blob([bytes], {
+    type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.rel = "noopener";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 60000);
+}
+
+function openCostToolFile() {
+  if (!isStock()) return;
+  if (typeof JSZip === "undefined" || typeof patchCostToolXlsx !== "function") {
+    alert("엑셀 처리 도구를 불러오지 못했어요.\n인터넷 연결을 확인한 뒤 새로고침해서 다시 시도해 주세요.");
+    return;
+  }
+  const { values } = buildCostToolValues(items, stockQtys);
+  if (!Object.keys(values).length) {
+    alert("먼저 재고 수량을 1개 이상 입력해 주세요.");
+    return;
+  }
+  const input = document.getElementById("costToolFile");
+  input.value = "";
+  input.click();
+}
+
+async function fillCostToolXlsx(file) {
   const btn = document.getElementById("btnSheetMain");
   const label = btn ? btn.textContent : "";
-  if (btn) { btn.disabled = true; btn.textContent = "보내는 중..."; }
-
+  if (btn) { btn.disabled = true; btn.textContent = "엑셀 채우는 중..."; }
   try {
-    const res = await fetch(SHEET_ENDPOINT, {
-      method: "POST",
-      // text/plain 이어야 브라우저 사전요청(preflight) 없이 Apps Script 로 전달됩니다.
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({ date: dateKey(), mode: "stock", rows })
-    });
-    const out = await res.json();
-    if (!out || !out.ok) throw new Error((out && out.error) || "저장 실패");
-    showToast(`${out.sheet} 탭에 재고 ${out.added}개 품목을 저장했어요!`);
+    const { values, missing } = buildCostToolValues(items, stockQtys);
+    const count = Object.keys(values).length;
+    if (!count) {
+      alert("먼저 재고 수량을 1개 이상 입력해 주세요.");
+      return;
+    }
+    const patched = await patchCostToolXlsx(await readFileBuffer(file), values, { forceRecalc: true });
+    const name = costToolFileName();
+    saveXlsxFile(patched, name);
+
+    let msg = "✅ 원가툴 엑셀을 채웠어요.\n\n" +
+      `• 넣은 품목: ${count}개\n` +
+      `• 저장 파일: ${name}\n\n` +
+      "엑셀에서 열면 총액·재고총액이 자동으로 다시 계산돼요.\n" +
+      "수량을 넣지 않은 품목은 원가툴의 기존 값을 그대로 뒀어요.";
+    if (missing.length) msg += `\n\n• 원가툴에 없어서 건너뛴 품목: ${missing.join(", ")}`;
+    alert(msg);
   } catch (err) {
     console.error(err);
-    showToast("전송이 안 됐어요. 잠시 후 다시 눌러 주세요");
+    const raw = String((err && err.message) || err);
+    if (/품목명|구조/.test(raw)) {
+      alert("원가툴 파일이 지난달과 달라 보여서 아무 값도 넣지 않았어요.\n이번 달 원가툴 파일이 맞는지 확인해 주세요.\n\n(" + raw + ")");
+    } else if (/시트를 찾지 못|셀을 찾지 못|zip|End of data/i.test(raw)) {
+      alert("원가툴 엑셀 파일을 읽지 못했어요.\n원가툴 파일(.xlsx)을 다시 선택해 주세요.\n\n(" + raw + ")");
+    } else {
+      alert("엑셀 채우기에 실패했어요.\n" + raw);
+    }
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = label; }
   }
 }
 
-document.getElementById("btnSheetMain").onclick = sendToSheet;
+document.getElementById("btnSheetMain").onclick = openCostToolFile;
+document.getElementById("costToolFile").onchange = (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = "";   // 같은 파일을 다시 골라도 동작하도록 초기화
+  if (file) fillCostToolXlsx(file);
+};
 
 // ── 공지 (공유 시트 '공지' 탭 · 누구나 작성/조회/삭제) ──
 const NOTICE_MAX_LEN = 1000;
