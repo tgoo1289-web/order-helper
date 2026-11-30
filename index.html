@@ -2003,8 +2003,8 @@ function openCostToolFile() {
     return;
   }
   const { values } = buildCostToolValues(items, stockQtys);
-  // 원가툴 매핑 품목이 없어도, 원가툴에 없는 추가 품목만 있으면 엑셀 오른쪽(AJ~AM)에 모아 적는다
-  if (!Object.keys(values).length && !stockExtraItems().length) {
+  // 원가툴 매핑 품목이 없어도, 원가툴에 없는 추가 품목만 있으면 엑셀 3번째 시트에 모아 적는다
+  if (!buildCostToolInputRows(items, stockQtys).length) {
     alert("먼저 재고 수량을 1개 이상 입력해 주세요.");
     return;
   }
@@ -2020,20 +2020,22 @@ async function fillCostToolXlsx(file) {
   try {
     const { values } = buildCostToolValues(items, stockQtys);
     const count = Object.keys(values).length;
-    const extra = stockExtraItems();   // 원가툴에 없는(새로 추가한) 품목
-    if (!count && !extra.length) {
+    const inputs = buildCostToolInputRows(items, stockQtys);   // 원가툴 반영 + 미포함 전부
+    const extra = stockExtraItems();                            // 원가툴에 없는(새로 추가한) 품목
+    if (!inputs.length) {
       alert("먼저 재고 수량을 1개 이상 입력해 주세요.");
       return;
     }
     const patched = await patchCostToolXlsx(await readFileBuffer(file), values,
-      { forceRecalc: true, extraItems: extra });
+      { forceRecalc: true, inputs });
     const name = costToolFileName();
     saveXlsxFile(patched, name);
 
     let msg = "✅ 원가툴 엑셀을 채웠어요.\n\n";
     if (count) msg += `• 넣은 품목: ${count}개\n`;
-    if (extra.length) msg += `• 추가 품목(원가툴 미포함): ${extra.length}개 → '2.매출원가표' 오른쪽 AJ~AM열에 따로 모았어요.\n`;
-    msg += `• 저장 파일: ${name}\n\n` +
+    if (extra.length) msg += `• 추가 품목(원가툴 미포함): ${extra.length}개\n`;
+    msg += `• 앱 입력 내역: '3.앱입력내역' 시트에 ${inputs.length}개 품목을 정리했어요.\n` +
+      `• 저장 파일: ${name}\n\n` +
       "엑셀에서 열면 총액·재고총액이 자동으로 다시 계산돼요.\n" +
       "수량을 넣지 않은 품목은 원가툴의 기존 값을 그대로 뒀어요.";
     alert(msg);

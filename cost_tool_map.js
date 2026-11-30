@@ -152,6 +152,30 @@ function costToolConvertQty(qty, inputUnit, refUnit) {
   return Math.round((inputBase / ref.base) * 1000) / 1000;
 }
 
+/* 앱 입력 내역 → 3.앱입력내역 시트 행 (수량 > 0 인 품목 전부: 원가툴 반영 + 미포함) */
+function buildCostToolInputRows(items, stockQtys) {
+  var out = [];
+  for (var i = 0; i < items.length; i++) {
+    var it = items[i], entry = stockQtys[it.id] || {};
+    var q = Number(entry.qty);
+    if (!isFinite(q) || q <= 0) continue;
+    var unit = String(entry.unit === null || entry.unit === undefined ? "" : entry.unit).trim();
+    var map = COST_TOOL_CELLS[it.group + "|" + it.name];
+    if (map) {
+      out.push({
+        kind: "원가툴 반영", group: it.group, name: it.name, qty: q, unit: unit,
+        base: map[2], converted: costToolConvertQty(q, unit, map[2]), ref: map[0]
+      });
+    } else {
+      out.push({
+        kind: "추가 품목(미포함)", group: it.group, name: it.name, qty: q, unit: unit,
+        base: "-", converted: "-", ref: "-"
+      });
+    }
+  }
+  return out;
+}
+
 /* 재고조사 입력값 → 원가툴 셀 값 */
 function buildCostToolValues(items, stockQtys) {
   var out = {}, missing = [], zero = [];

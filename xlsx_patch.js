@@ -4,8 +4,9 @@
  * 대상 파일: 'AJL_ ... 브랜드 원가툴.xlsx'
  *   - 1.사입식자재단가  (sheet1) : 절대 건드리지 않음
  *   - 2.매출원가표      (sheet2) : 재고 셀(M/U/AC)의 <v> 값만 삽입/교체
- *                        + 원가툴에 없는 '추가 품목'은 오른쪽 AJ~AM 빈 구역에
- *                          문자열(inlineStr)로 모아 적는다 (2행 제목, 3행 머리글)
+ *   - 3.앱입력내역      (새 시트) : 앱에서 입력한 모든 품목(원가툴 반영 + 미포함)의
+ *                                  입력수량·단위·환산수량·적용셀을 표로 정리
+ *                                  (이미 있으면 내용만 교체, 중복 생성 없음)
  *
  * 원칙
  *   1) zip 안의 다른 엔트리(시트1, styles, sharedStrings, theme, drawings,
@@ -16,7 +17,9 @@
  *      - 수식이 들어 있는 셀은 절대 덮어쓰지 않고 예외를 던진다
  *      - 쓰기 전에 그 행의 품목명(K/S/AA열)을 읽어 기대값과 대조한다
  *        (다음 달 원가툴에서 행이 밀리면 엉뚱한 칸에 쓰지 않고 중단)
- *   3) workbook.xml 에는 calcPr fullCalcOnLoad="1" 한 속성만 추가한다.
+ *   3) 3.앱입력내역 시트는 inlineStr 로만 써서 sharedStrings.xml 을 건드리지 않고,
+ *      workbook.xml · workbook.xml.rels · [Content_Types].xml 에만 최소한을 더한다.
+ *   4) workbook.xml 에는 calcPr fullCalcOnLoad="1" 한 속성만 추가한다.
  *      → 엑셀이 파일을 열 때 수식 체인(P=M*O, SUMIF, 합계 …)을 다시 계산한다.
  *
  * 사용
@@ -25,15 +28,21 @@
  *   const out = await patchCostToolXlsx(await file.arrayBuffer(), values);
  *   saveBlob(new Blob([out], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }), name);
  *
- *   // 원가툴에 없는 추가 품목까지 함께 적기 (AJ~AM)
+ *   // 앱 입력 내역까지 3번째 시트에 정리
  *   const out2 = await patchCostToolXlsx(buf, values, {
  *     forceRecalc: true,
- *     extraItems: [{ group: "청량", name: "새우깡", qty: 2, unit: "봉" }]
+ *     inputs: [{ kind: "원가툴 반영", group: "청량", name: "통깨", qty: 500, unit: "g",
+ *                base: "1kg", converted: 0.5, ref: "M23" }]
  *   });
  * ========================================================================== */
 
 var COST_TOOL_SHEET_PATH = "xl/worksheets/sheet2.xml";
 var COST_TOOL_WORKBOOK_PATH = "xl/workbook.xml";
+var COST_TOOL_WORKBOOK_RELS_PATH = "xl/_rels/workbook.xml.rels";
+var COST_TOOL_CONTENT_TYPES_PATH = "[Content_Types].xml";
+var COST_TOOL_INPUT_SHEET_NAME = "3.앱입력내역";
+var COST_TOOL_INPUT_HEADERS = ["구분", "거래처", "품목명", "입력수량", "입력단위", "원가툴기준", "환산수량", "적용셀"];
+var COST_TOOL_INPUT_COLS = ["A", "B", "C", "D", "E", "F", "G", "H"];
 
 /* 재고(수량)를 넣어도 되는 셀 범위 — 합계·수식 셀 보호용 화이트리스트 */
 var COST_TOOL_ALLOWED = (function () {
@@ -96,8 +105,8 @@ function costToolNormName(s) {
   return String(s || "").toLowerCase().replace(/\s+/g, "").trim();
 }
 
-/* sheet2.xml 문자열에서 셀 하나의 값만 교체 */
-function costToolSetCell(xml, ref, value) {
+/* sheet2.xml 문자열에서 셀 하나의 값만 교체 (styleId 를 주면 셀 서식만 바꿔 끼운다) */
+function costToolSetCell(xml, ref, value, styleId) {
   if (!COST_TOOL_ALLOWED[ref]) throw new Error("허용되지 않은 셀: " + ref);
   var re = new RegExp('<c r="' + ref + '"([^>]*?)(?:/>|>([\\s\\S]*?)</c>)');
   var m = re.exec(xml);
@@ -106,12 +115,109 @@ function costToolSetCell(xml, ref, value) {
   if (/(^|\s)t="/.test(attrs)) throw new Error("문자 셀은 건드리지 않습니다: " + ref);
   var inner = m[2] || "";
   if (inner.indexOf("<f") !== -1) throw new Error("수식 셀은 덮어쓰지 않습니다: " + ref);
+  if (styleId !== undefined && styleId !== null) {
+    // 같은 xf 의 복사본(숫자 서식만 소수 허용)으로 바꿔 단다
+    if (/\bs="\d+"/.test(attrs)) attrs = attrs.replace(/\bs="\d+"/, 's="' + styleId + '"');
+    else attrs = ' s="' + styleId + '"' + attrs;
+  }
   if (inner.indexOf("<v>") !== -1) {
     var nv = inner.replace(/<v>[\s\S]*?<\/v>/, "<v>" + costToolFormatNumber(value) + "</v>");
     return xml.slice(0, m.index) + '<c r="' + ref + '"' + attrs + ">" + nv + "</c>" + xml.slice(m.index + m[0].length);
   }
   if (inner.trim() !== "") throw new Error("예상 밖 셀 내용: " + ref + " → " + inner);
-  return xml.slice(0, m.index) + '<c r="' + ref + '"' + attrs + "><v>" + costToolFormatNumber(value) + "</v></c>" + xml.slice(m.index + m[0].length);
+  return xml.slice(0, m.index) + '<c r="' + ref + '"' + attrs + '><v>' + costToolFormatNumber(value) + "</v></c>" + xml.slice(m.index + m[0].length);
+}
+
+/* 3.앱입력내역 표 서식: 가는 테두리(+머리글 굵게) xf 를 준비한다.
+   기존 fonts/borders 에 맞는 것이 있으면 재사용하고, 없으면 하나만 더한다. */
+function costToolEnsureThinBorder(xml) {
+  var m = /<borders\b([^>]*?)>([\s\S]*?)<\/borders>/.exec(xml);
+  var thin = '<border><left style="thin"><color indexed="64"/></left>' +
+    '<right style="thin"><color indexed="64"/></right>' +
+    '<top style="thin"><color indexed="64"/></top>' +
+    '<bottom style="thin"><color indexed="64"/></bottom><diagonal/></border>';
+  if (!m) {
+    return { xml: xml.replace(/<cellStyleXfs\b/,
+      '<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border>' + thin + '</borders><cellStyleXfs'), id: 1 };
+  }
+  var list = [], re = /<border\b[^>]*?(?:\/>|>[\s\S]*?<\/border>)/g, b;
+  while ((b = re.exec(m[2]))) list.push(b[0]);
+  for (var i = 0; i < list.length; i++) {
+    if ((list[i].match(/style="thin"/g) || []).length >= 4) return { xml: xml, id: i };
+  }
+  var attrs = m[1].replace(/count="\d+"/, 'count="' + (list.length + 1) + '"');
+  return {
+    xml: xml.slice(0, m.index) + "<borders" + attrs + ">" + m[2] + thin + "</borders>" +
+      xml.slice(m.index + m[0].length),
+    id: list.length
+  };
+}
+
+function costToolEnsureBoldFont(xml) {
+  var m = /<fonts\b([^>]*?)>([\s\S]*?)<\/fonts>/.exec(xml);
+  if (!m) return { xml: xml, id: 0 };
+  var list = [], re = /<font\b[^>]*?(?:\/>|>[\s\S]*?<\/font>)/g, f;
+  while ((f = re.exec(m[2]))) list.push(f[0]);
+  for (var i = 0; i < list.length; i++) {
+    if (/<b\/>/.test(list[i]) && !/<i\/>/.test(list[i]) && /Malgun Gothic/.test(list[i])) return { xml: xml, id: i };
+  }
+  for (var j = 0; j < list.length; j++) {
+    if (/<b\/>/.test(list[j]) && !/<i\/>/.test(list[j])) return { xml: xml, id: j };
+  }
+  var bold = '<font><b/><sz val="11"/><color rgb="FF000000"/><name val="Malgun Gothic"/><family val="3"/><charset val="129"/></font>';
+  var attrs = m[1].replace(/count="\d+"/, 'count="' + (list.length + 1) + '"');
+  return {
+    xml: xml.slice(0, m.index) + "<fonts" + attrs + ">" + m[2] + bold + "</fonts>" +
+      xml.slice(m.index + m[0].length),
+    id: list.length
+  };
+}
+
+/* 한글이 그대로 보이도록 맑은 고딕(가본) 폰트를 고른다 (없으면 하나 더한다) */
+function costToolEnsureNormalFont(xml) {
+  var m = /<fonts\b([^>]*?)>([\s\S]*?)<\/fonts>/.exec(xml);
+  if (!m) return { xml: xml, id: 0 };
+  var list = [], re = /<font\b[^>]*?(?:\/>|>[\s\S]*?<\/font>)/g, f;
+  while ((f = re.exec(m[2]))) list.push(f[0]);
+  for (var i = 0; i < list.length; i++) {
+    if (/Malgun Gothic/.test(list[i]) && !/<b\/>/.test(list[i]) && !/<i\/>/.test(list[i])) return { xml: xml, id: i };
+  }
+  var normal = '<font><sz val="11"/><color rgb="FF000000"/><name val="Malgun Gothic"/><family val="3"/><charset val="129"/></font>';
+  var attrs = m[1].replace(/count="\d+"/, 'count="' + (list.length + 1) + '"');
+  return {
+    xml: xml.slice(0, m.index) + "<fonts" + attrs + ">" + m[2] + normal + "</fonts>" +
+      xml.slice(m.index + m[0].length),
+    id: list.length
+  };
+}
+
+function costToolAppendXf(xml, xf) {
+  var m = /<cellXfs\b([^>]*?)>([\s\S]*?)<\/cellXfs>/.exec(xml);
+  if (!m) throw new Error("styles.xml 의 cellXfs 를 찾지 못했습니다.");
+  var list = [], re = /<xf\b[^>]*?(?:\/>|>[\s\S]*?<\/xf>)/g, x;
+  while ((x = re.exec(m[2]))) list.push(x[0]);
+  var attrs = m[1].replace(/count="\d+"/, 'count="' + (list.length + 1) + '"');
+  return {
+    xml: xml.slice(0, m.index) + "<cellXfs" + attrs + ">" + m[2] + xf + "</cellXfs>" +
+      xml.slice(m.index + m[0].length),
+    id: list.length
+  };
+}
+
+/* 테두리(+머리글 굵게·가운데) 서식 xf 를 만들어 그 번호를 준다 */
+function costToolEnsureTableStyle(stylesXml, opts) {
+  var xml = stylesXml, fontId = 0, borderId = 0;
+  var f = opts.bold ? costToolEnsureBoldFont(xml) : costToolEnsureNormalFont(xml);
+  xml = f.xml; fontId = f.id;
+  if (opts.border) {
+    var b = costToolEnsureThinBorder(xml);
+    xml = b.xml; borderId = b.id;
+  }
+  var xf = '<xf numFmtId="0" fontId="' + fontId + '" fillId="0" borderId="' + borderId + '" xfId="0"' +
+    (fontId ? ' applyFont="1"' : '') + (borderId ? ' applyBorder="1"' : '') +
+    ' applyAlignment="1"><alignment vertical="center"' + (opts.center ? ' horizontal="center"' : '') + '/></xf>';
+  var appended = costToolAppendXf(xml, xf);
+  return { xml: appended.xml, styleId: appended.id };
 }
 
 /* workbook.xml 의 calcPr 에 fullCalcOnLoad="1" 추가 */
@@ -122,16 +228,77 @@ function costToolForceRecalc(xml) {
   });
 }
 
-/* ==========================================================================
- * 원가툴에 없는 '추가 품목' → 2.매출원가표 오른쪽 AJ~AM 빈 구역
- *   AJ2 : 제목 / AJ3~AM3 : 거래처·품목명·수량·단위 / 4행부터 한 줄씩
- *   - 이 구역은 기존 표(Z~AF 3블록)와 병합·수식·합계가 전혀 겹치지 않는다
- *   - 값이 이미 적혀 있는 칸이 있으면 덮어쓰지 않고 중단한다
- * ========================================================================== */
-var COST_TOOL_EXTRA_COLS = ["AJ", "AK", "AL", "AM"];
-var COST_TOOL_EXTRA_TITLE = "추가 품목 (원가툴 미포함)";
-var COST_TOOL_EXTRA_HEADERS = ["거래처", "품목명", "수량", "단위"];
+/* --------------------------------------------------------------------------
+ * 소수 수량 서식
+ *   원가툴 수량 간은 #,##0(정수) 서식이라 0.5 를 넣으면 화면에 1 로 보인다.
+ *   (1kg 기준에 500g 을 넣는 단위 환산이 생기면서 생긴 문제)
+ *   → 기존 셀 서식(xf)을 그대로 복사해 숫자 서식만 #,##0.### 으로 바꾸고,
+ *     그 셀에만 복사본을 달아 준다. 다른 셀·테두리·색은 그대로다.
+ * ------------------------------------------------------------------------ */
+var COST_TOOL_FRAC_FMT_CODE = "#,##0.###";
 
+/* 그 셀의 현재 스타일 번호 (s 속성, 없으면 0) */
+function costToolReadStyle(xml, ref) {
+  var re = new RegExp('<c r="' + ref + '"([^>]*?)(?:/>|>)');
+  var m = re.exec(xml);
+  if (!m) return 0;
+  var sm = /\bs="(\d+)"/.exec(m[1] || "");
+  return sm ? Number(sm[1]) : 0;
+}
+
+function costToolEnsureFracStyle(stylesXml, baseStyleId) {
+  var xml = stylesXml, fmtId = null, maxId = 163;
+
+  var numFmtsM = /<numFmts\b([^>]*?)>([\s\S]*?)<\/numFmts>/.exec(xml);
+  if (numFmtsM) {
+    var each = /<numFmt\b[^>]*\/>/g, e, cnt = 0;
+    while ((e = each.exec(numFmtsM[2]))) {
+      cnt++;
+      var idm = /\bnumFmtId="(\d+)"/.exec(e[0]);
+      if (idm) maxId = Math.max(maxId, Number(idm[1]));
+      var cdm = /\bformatCode="([^"]*)"/.exec(e[0]);
+      if (cdm && costToolUnescape(cdm[1]) === COST_TOOL_FRAC_FMT_CODE && fmtId === null) {
+        fmtId = Number(idm[1]);
+      }
+    }
+    if (fmtId === null) {
+      fmtId = maxId + 1;
+      var cntM = /\bcount="(\d+)"/.exec(numFmtsM[1]);
+      var openTag = "<numFmts" + (cntM
+        ? numFmtsM[1].replace(/count="\d+"/, 'count="' + (Number(cntM[1]) + 1) + '"')
+        : numFmtsM[1] + ' count="' + (cnt + 1) + '"') + ">";
+      xml = xml.slice(0, numFmtsM.index) + openTag + numFmtsM[2] +
+        '<numFmt numFmtId="' + fmtId + '" formatCode="' + costToolEscape(COST_TOOL_FRAC_FMT_CODE) + '"/>' +
+        "</numFmts>" + xml.slice(numFmtsM.index + numFmtsM[0].length);
+    }
+  } else {
+    fmtId = 164;
+    xml = xml.replace(/<cellXfs\b/, '<numFmts count="1"><numFmt numFmtId="' + fmtId +
+      '" formatCode="' + costToolEscape(COST_TOOL_FRAC_FMT_CODE) + '"/></numFmts><cellXfs');
+  }
+
+  var xfsM = /<cellXfs\b([^>]*?)>([\s\S]*?)<\/cellXfs>/.exec(xml);
+  if (!xfsM) throw new Error("styles.xml 의 cellXfs 를 찾지 못했습니다.");
+  var list = [], re = /<xf\b[^>]*?(?:\/>|>[\s\S]*?<\/xf>)/g, m;
+  while ((m = re.exec(xfsM[2]))) list.push(m[0]);
+  var base = list[baseStyleId];
+  if (!base) return { xml: xml, styleId: baseStyleId };
+
+  var newXf = /\bnumFmtId="\d+"/.test(base)
+    ? base.replace(/\bnumFmtId="\d+"/, 'numFmtId="' + fmtId + '"')
+    : base.replace(/^<xf\b/, '<xf numFmtId="' + fmtId + '"');
+  if (!/applyNumberFormat=/.test(newXf)) newXf = newXf.replace(/^<xf\b/, '<xf applyNumberFormat="1"');
+
+  var newId = list.length;
+  var attrs = xfsM[1].replace(/\bcount="\d+"/, 'count="' + (newId + 1) + '"');
+  xml = xml.slice(0, xfsM.index) + "<cellXfs" + attrs + ">" + xfsM[2] + newXf + "</cellXfs>" +
+    xml.slice(xfsM.index + xfsM[0].length);
+  return { xml: xml, styleId: newId };
+}
+
+/* ==========================================================================
+ * 3.앱입력내역 시트
+ * ========================================================================== */
 function costToolEscape(s) {
   return String(s === null || s === undefined ? "" : s)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -155,146 +322,178 @@ function costToolCellStr(ref, text) {
     costToolEscape(text) + "</t></is></c>";
 }
 
-function costToolCellRef(cellXml) {
-  var m = /^<c r="([A-Z]+)(\d+)"/.exec(cellXml);
-  return m ? { col: m[1], row: Number(m[2]), ref: m[1] + m[2] } : null;
+/* 숫자는 숫자 셀, 그 밖의 값은 문자열 셀 ('-' 같은 표시값). s 는 셀 서식 번호 */
+function costToolCellAuto(ref, v, s) {
+  var st = (s === null || s === undefined) ? "" : ' s="' + s + '"';
+  if (typeof v === "number" && isFinite(v)) {
+    return '<c r="' + ref + '"' + st + "><v>" + costToolFormatNumber(v) + "</v></c>";
+  }
+  return '<c r="' + ref + '"' + st + ' t="inlineStr"><is><t xml:space="preserve">' +
+    costToolEscape(v === null || v === undefined ? "" : String(v)) + "</t></is></c>";
 }
 
-/* 그 행에서 셀들의 마지막 열까지만큼 spans 를 넓힌다 */
-function costToolWidenSpans(attrs, maxCol) {
-  return attrs.replace(/\bspans="(\d+):(\d+)"/, function (all, lo, hi) {
-    var top = Math.max(Number(hi), maxCol);
-    return 'spans="' + lo + ":" + top + '"';
-  });
-}
-
-/* 한 행의 셀들을 넣거나(있으면 교체) 행 자체가 없으면 새로 만든다 */
-function costToolPutRowCells(xml, rowNum, cells) {
-  var maxCol = 0;
-  for (var i = 0; i < cells.length; i++) {
-    var info = costToolCellRef(cells[i]);
-    if (info) maxCol = Math.max(maxCol, costToolColIndex(info.col));
-  }
-
-  // 이미 있는 행이면 그 안에서 교체/추가 (여러 행을 한 번에 훑는다)
-  var rowRe = /<row\b([^>]*?)(\/>|>([\s\S]*?)<\/row>)/g;
-  var m, hits = [];
-  while ((m = rowRe.exec(xml))) {
-    var rm = /\br="(\d+)"/.exec(m[1]);
-    if (rm && Number(rm[1]) === rowNum) {
-      hits.push({ start: m.index, end: m.index + m[0].length, attrs: m[1], inner: m[3] || "" });
-      break;
-    }
-  }
-
-  if (hits.length) {
-    var h = hits[0], inner = h.inner;
-    for (var j = 0; j < cells.length; j++) {
-      var ci = costToolCellRef(cells[j]);
-      var cellRe = new RegExp('<c r="' + ci.ref + '"(?:[^>]*?)(?:/>|>[\\s\\S]*?</c>)');
-      if (cellRe.test(inner)) inner = inner.replace(cellRe, cells[j]);
-      else inner += cells[j];
-    }
-    var rowXml = "<row" + costToolWidenSpans(h.attrs, maxCol) + ">" + inner + "</row>";
-    return xml.slice(0, h.start) + rowXml + xml.slice(h.end);
-  }
-
-  // 없는 행이면 바로 앞 행 뒤에 끼워 넣는다
-  var newRow = '<row r="' + rowNum + '" spans="1:' + maxCol + '">' + cells.join("") + "</row>";
-  var prevRe = new RegExp('<row\\b[^>]*\\br="' + (rowNum - 1) + '"[^>]*?(?:/>|>[\\s\\S]*?</row>)');
-  var pv = prevRe.exec(xml);
-  if (pv) {
-    var at = pv.index + pv[0].length;
-    return xml.slice(0, at) + newRow + xml.slice(at);
-  }
-  return xml.replace("</sheetData>", newRow + "</sheetData>");
-}
-
-/* 추가 품목 목록을 검증·정리한다 (수량 0·빈 이름은 버린다) */
-function costToolCleanExtraItems(extraItems) {
-  var out = [], src = extraItems || [];
+/* 앱이 넘긴 입력 내역을 표 행으로 정리한다 */
+function costToolInputRows(inputs) {
+  var out = [], src = inputs || [];
   for (var i = 0; i < src.length; i++) {
-    var e = src[i] || {};
-    var name = String(e.name === null || e.name === undefined ? "" : e.name).trim();
-    var qty = Number(e.qty);
-    if (!name || !isFinite(qty) || qty === 0) continue;
+    var r = src[i] || {};
+    var name = String(r.name === null || r.name === undefined ? "" : r.name).trim();
+    var qty = Number(r.qty);
+    if (!name || !isFinite(qty)) continue;
+    var ref = r.ref === null || r.ref === undefined ? "" : String(r.ref).trim();
+    var mapped = ref !== "" && ref !== "-";
+    var base = r.base === null || r.base === undefined || String(r.base).trim() === "" ? "-" : String(r.base).trim();
+    var conv = r.converted;
+    var hasConv = conv !== null && conv !== undefined && conv !== "" && conv !== "-" && isFinite(Number(conv));
     out.push({
-      group: String(e.group === null || e.group === undefined ? "" : e.group).trim(),
+      kind: String(r.kind || (mapped ? "원가툴 반영" : "추가 품목(미포함)")),
+      group: String(r.group === null || r.group === undefined ? "" : r.group).trim(),
       name: name,
       qty: qty,
-      unit: String(e.unit === null || e.unit === undefined ? "" : e.unit).trim()
+      unit: String(r.unit === null || r.unit === undefined ? "" : r.unit).trim(),
+      base: mapped ? base : "-",
+      converted: (mapped && hasConv) ? Number(conv) : "-",
+      ref: mapped ? ref : "-"
     });
   }
   return out;
 }
 
-/* 대상 구역(AJ~AM, 2~(3+n)행)에 이미 값·수식이 적혀 있으면 덮어쓰지 않는다 */
-function costToolAssertExtraZoneFree(xml, list) {
-  var lastRow = 3 + list.length;
-  var rowRe = /<row\b([^>]*?)(\/>|>([\s\S]*?)<\/row>)/g;
-  var m;
-  while ((m = rowRe.exec(xml))) {
-    var rm = /\br="(\d+)"/.exec(m[1]);
-    if (!rm) continue;
-    var rn = Number(rm[1]);
-    if (rn < 2 || rn > lastRow) continue;
-    for (var i = 0; i < COST_TOOL_EXTRA_COLS.length; i++) {
-      var col = COST_TOOL_EXTRA_COLS[i];
-      var cellRe = new RegExp('<c r="' + col + rn + '"([^>]*?)(?:/>|>([\\s\\S]*?)</c>)');
-      var cm = cellRe.exec(m[3] || "");
-      if (!cm) continue;
-      var inner = cm[2] || "";
-      if (/<f\b/.test(inner) || /<v>\s*\S/.test(inner) || /<is>\s*\S/.test(inner)) {
-        throw new Error("원가툴 파일의 " + col + rn + " 칸에 이미 값이 있어 덮어쓰지 않았습니다. 그 칸을 비운 뒤 다시 시도해 주세요.");
-      }
-    }
+function costToolInputSheetXml(rows, styles) {
+  styles = styles || {};
+  var hs = styles.header, bs = styles.body;
+  var lastRow = rows.length + 1;
+  var out = [];
+  out.push('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>');
+  out.push('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">');
+  out.push('<dimension ref="A1:H' + lastRow + '"/>');
+  out.push('<sheetViews><sheetView workbookViewId="0">' +
+    '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>' +
+    '<selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView></sheetViews>');
+  out.push('<sheetFormatPr defaultRowHeight="15"/>');
+  out.push('<cols>' +
+    '<col min="1" max="1" width="20" customWidth="1"/>' +
+    '<col min="2" max="2" width="14" customWidth="1"/>' +
+    '<col min="3" max="3" width="24" customWidth="1"/>' +
+    '<col min="4" max="4" width="10" customWidth="1"/>' +
+    '<col min="5" max="5" width="9" customWidth="1"/>' +
+    '<col min="6" max="6" width="12" customWidth="1"/>' +
+    '<col min="7" max="7" width="10" customWidth="1"/>' +
+    '<col min="8" max="8" width="9" customWidth="1"/>' +
+    '</cols>');
+  out.push('<sheetData>');
+
+  var headCells = "";
+  for (var c = 0; c < COST_TOOL_INPUT_HEADERS.length; c++) {
+    headCells += costToolCellAuto(COST_TOOL_INPUT_COLS[c] + "1", COST_TOOL_INPUT_HEADERS[c], hs);
   }
+  out.push('<row r="1" spans="1:8" ht="20" customHeight="1">' + headCells + "</row>");
+
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i], rowNum = i + 2;
+    var vals = [r.kind, r.group, r.name, r.qty, r.unit, r.base, r.converted, r.ref];
+    var cells = "";
+    for (var k = 0; k < vals.length; k++) {
+      cells += costToolCellAuto(COST_TOOL_INPUT_COLS[k] + rowNum, vals[k], bs);
+    }
+    out.push('<row r="' + rowNum + '" spans="1:8">' + cells + "</row>");
+  }
+
+  out.push("</sheetData>");
+  out.push('<pageMargins left="0.7" right="0.7" top="0.85" bottom="0.85" header="0.3" footer="0.3"/>');
+  out.push("</worksheet>");
+  return out.join("");
 }
 
-function costToolAddExtraItems(xml, extraItems) {
-  var list = costToolCleanExtraItems(extraItems);
-  if (!list.length) return { xml: xml, added: 0 };
-  costToolAssertExtraZoneFree(xml, list);
+/* 이름으로 시트 태그를 찾는다 */
+function costToolFindSheetTag(wbXml, name) {
+  var re = /<sheet\b[^>]*\/>/g, m;
+  while ((m = re.exec(wbXml))) {
+    var nm = /\bname="([^"]*)"/.exec(m[0]);
+    if (nm && costToolUnescape(nm[1]) === name) return m[0];
+  }
+  return null;
+}
 
-  var byRow = {}, order = [];
-  function put(rowNum, cellXml) {
-    if (!byRow[rowNum]) { byRow[rowNum] = []; order.push(rowNum); }
-    byRow[rowNum].push(cellXml);
+/* rels 에서 Id 로 Relationship 태그를 찾는다 */
+function costToolFindRelTag(relsXml, id) {
+  var re = /<Relationship\b[^>]*\/>/g, m;
+  while ((m = re.exec(relsXml))) {
+    var idm = /\bId="([^"]*)"/.exec(m[0]);
+    if (idm && idm[1] === id) return m[0];
+  }
+  return null;
+}
+
+/* Target("worksheets/sheet3.xml" 또는 "/xl/worksheets/sheet3.xml") → zip 경로 */
+function costToolPartPath(target) {
+  var t = String(target || "").trim();
+  if (t.charAt(0) === "/") return t.slice(1);
+  return "xl/" + t;
+}
+
+/* 3.앱입력내역 시트를 새로 만들거나 기존 시트 내용을 교체한다.
+   workbook.xml / rels / [Content_Types].xml 은 필요한 최소한만 고친다. */
+async function costToolPutInputSheet(zip, rows, wbXml, styles) {
+  var wb = wbXml;
+  var relsEntry = zip.file(COST_TOOL_WORKBOOK_RELS_PATH);
+  var rels = relsEntry ? await relsEntry.async("string") :
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
+
+  var sheetTag = costToolFindSheetTag(wb, COST_TOOL_INPUT_SHEET_NAME);
+  var sheetPath = null;
+
+  if (sheetTag) {
+    var ridM = /\br:id="([^"]*)"/.exec(sheetTag);
+    if (ridM) {
+      var relTag = costToolFindRelTag(rels, ridM[1]);
+      var tgtM = relTag ? /\bTarget="([^"]*)"/.exec(relTag) : null;
+      if (tgtM) sheetPath = costToolPartPath(costToolUnescape(tgtM[1]));
+    }
+    if (!sheetPath) throw new Error("3.앱입력내역 시트의 위치를 찾지 못했습니다.");
   }
 
-  put(2, costToolCellStr("AJ2", COST_TOOL_EXTRA_TITLE));
-  put(3, costToolCellStr("AJ3", COST_TOOL_EXTRA_HEADERS[0]));
-  put(3, costToolCellStr("AK3", COST_TOOL_EXTRA_HEADERS[1]));
-  put(3, costToolCellStr("AL3", COST_TOOL_EXTRA_HEADERS[2]));
-  put(3, costToolCellStr("AM3", COST_TOOL_EXTRA_HEADERS[3]));
+  if (!sheetPath) {
+    // 새 시트: 비어 있는 sheetN.xml 경로와 sheetId·rId 를 고른다
+    var n = 3;
+    while (zip.file("xl/worksheets/sheet" + n + ".xml")) n++;
+    sheetPath = "xl/worksheets/sheet" + n + ".xml";
 
-  for (var i = 0; i < list.length; i++) {
-    var r = 4 + i, it = list[i];
-    put(r, costToolCellStr("AJ" + r, it.group));
-    put(r, costToolCellStr("AK" + r, it.name));
-    put(r, costToolCellNum("AL" + r, it.qty));
-    if (it.unit) put(r, costToolCellStr("AM" + r, it.unit));
+    var maxId = 0, sre = /<sheet\b[^>]*\bsheetId="(\d+)"/g, sm;
+    while ((sm = sre.exec(wb))) maxId = Math.max(maxId, Number(sm[1]));
+
+    var used = {}, rre = /\bId="(rId\d+)"/g, rm;
+    while ((rm = rre.exec(rels))) used[rm[1]] = true;
+    var k = 1;
+    while (used["rId" + k]) k++;
+    var newRid = "rId" + k;
+
+    if (wb.indexOf("</sheets>") === -1) throw new Error("workbook.xml 에 시트 목록이 없습니다.");
+    wb = wb.replace("</sheets>",
+      '<sheet name="' + costToolEscape(COST_TOOL_INPUT_SHEET_NAME) + '" sheetId="' + (maxId + 1) +
+      '" r:id="' + newRid + '"/></sheets>');
+
+    rels = rels.replace("</Relationships>",
+      '<Relationship Id="' + newRid +
+      '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"' +
+      ' Target="' + costToolEscape(sheetPath.replace(/^xl\//, "")) + '"/></Relationships>');
+    zip.file(COST_TOOL_WORKBOOK_RELS_PATH, rels, { createFolders: false });
+
+    var ctEntry = zip.file(COST_TOOL_CONTENT_TYPES_PATH);
+    if (!ctEntry) throw new Error("[Content_Types].xml 을 찾지 못했습니다.");
+    var ct = await ctEntry.async("string");
+    if (ct.indexOf('PartName="/' + sheetPath + '"') === -1) {
+      ct = ct.replace("</Types>",
+        '<Override PartName="/' + sheetPath +
+        '" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>');
+      zip.file(COST_TOOL_CONTENT_TYPES_PATH, ct, { createFolders: false });
+    }
   }
 
-  order.sort(function (a, b) { return a - b; });
-  for (var k = 0; k < order.length; k++) {
-    var rn = order[k];
-    var cells = byRow[rn].sort(function (a, b) {
-      return costToolColIndex(costToolCellRef(a).col) - costToolColIndex(costToolCellRef(b).col);
-    });
-    xml = costToolPutRowCells(xml, rn, cells);
-  }
-
-  // dimension 을 AM 까지 넓힌다
-  var amIdx = costToolColIndex("AM");
-  xml = xml.replace(/<dimension\b[^>]*\/>/, function (all) {
-    return all.replace(/ref="([A-Z]+)(\d+):([A-Z]+)(\d+)"/, function (a2, c1, r1, c2, r2) {
-      if (costToolColIndex(c2) >= amIdx) return a2;
-      return 'ref="' + c1 + r1 + ":AM" + r2 + '"';
-    });
-  });
-
-  return { xml: xml, added: list.length };
+  zip.file(sheetPath, costToolInputSheetXml(rows, styles), { createFolders: false });
+  return { workbookXml: wb, path: sheetPath };
 }
 
 async function patchCostToolXlsx(input, values, options) {
@@ -312,6 +511,11 @@ async function patchCostToolXlsx(input, values, options) {
 
   var refs = Object.keys(values || {});
   var mismatched = [];
+  var stylesEntry = zip.file("xl/styles.xml");
+  var stylesXml = stylesEntry ? await stylesEntry.async("string") : null;
+  var styleCache = {};        // 기존 xf 번호 → 소수 서식 xf 번호
+  var styleDirty = false;
+
   for (var i = 0; i < refs.length; i++) {
     var ref = refs[i];
     var raw = values[ref];
@@ -326,30 +530,56 @@ async function patchCostToolXlsx(input, values, options) {
         continue;
       }
     }
-    xml = costToolSetCell(xml, ref, qty);
+    // 소수로 환산된 수량은 화면에도 소수가 보이도록 그 셀만 서식을 바꿔 단다
+    var useStyle = null;
+    var n = Number(qty);
+    if (n !== Math.round(n)) {
+      if (!stylesXml) throw new Error("styles.xml 을 찾지 못했습니다.");
+      var baseS = costToolReadStyle(xml, ref);
+      if (!(baseS in styleCache)) {
+        var sr = costToolEnsureFracStyle(stylesXml, baseS);
+        stylesXml = sr.xml;
+        styleCache[baseS] = sr.styleId;
+        if (sr.styleId !== baseS) styleDirty = true;
+      }
+      if (styleCache[baseS] !== baseS) useStyle = styleCache[baseS];
+    }
+    xml = costToolSetCell(xml, ref, qty, useStyle);
   }
   if (mismatched.length) {
     throw new Error("원가툴 파일 구조가 바뀐 것 같습니다. 다음 셀의 품목명이 다릅니다: " + mismatched.join(", "));
   }
-
-  // 원가툴에 없는 추가 품목 → AJ~AM 구역에 모아 적는다
-  var extraAdded = 0;
-  if (options.extraItems && options.extraItems.length) {
-    var extraRes = costToolAddExtraItems(xml, options.extraItems);
-    xml = extraRes.xml;
-    extraAdded = extraRes.added;
-  }
-
   var changedCells = before !== xml;
 
-  var wbEntry = zip.file(COST_TOOL_WORKBOOK_PATH);
-  if (forceRecalc && wbEntry) {
-    var wb = await wbEntry.async("string");
-    var wbNew = costToolForceRecalc(wb);
-    if (wbNew !== wb) zip.file(COST_TOOL_WORKBOOK_PATH, wbNew, { createFolders: false });
+  if (changedCells) zip.file(COST_TOOL_SHEET_PATH, xml, { createFolders: false });
+  if (styleDirty) zip.file("xl/styles.xml", stylesXml, { createFolders: false });
+
+  // 3.앱입력내역 시트 (있으면 교체, 없으면 추가) — 표 서식(테두리·머리글 굵게)을 먼저 준비한다
+  var rows = costToolInputRows(options.inputs);
+  var sheet3Styles = null;
+  if (rows.length) {
+    if (!stylesXml) throw new Error("styles.xml 을 찾지 못했습니다.");
+    var hdr = costToolEnsureTableStyle(stylesXml, { bold: true, border: true, center: true });
+    stylesXml = hdr.xml;
+    var bdy = costToolEnsureTableStyle(stylesXml, { border: true });
+    stylesXml = bdy.xml;
+    sheet3Styles = { header: hdr.styleId, body: bdy.styleId };
+    styleDirty = true;
   }
 
-  if (changedCells) zip.file(COST_TOOL_SHEET_PATH, xml, { createFolders: false });
+  var wbEntry = zip.file(COST_TOOL_WORKBOOK_PATH);
+  if (wbEntry) {
+    var wbOrig = await wbEntry.async("string");
+    var wb = wbOrig;
+    if (rows.length) {
+      var res = await costToolPutInputSheet(zip, rows, wbOrig, sheet3Styles);
+      wb = res.workbookXml;
+    }
+    if (forceRecalc) wb = costToolForceRecalc(wb);
+    if (wb !== wbOrig) zip.file(COST_TOOL_WORKBOOK_PATH, wb, { createFolders: false });
+  }
+
+  if (styleDirty) zip.file("xl/styles.xml", stylesXml, { createFolders: false });
 
   return await zip.generateAsync({
     type: "uint8array",
@@ -365,7 +595,7 @@ if (typeof module !== "undefined" && module.exports) {
     COST_TOOL_ALLOWED: COST_TOOL_ALLOWED,
     costToolReadName: costToolReadName,
     costToolSharedStrings: costToolSharedStrings,
-    costToolAddExtraItems: costToolAddExtraItems,
-    costToolCleanExtraItems: costToolCleanExtraItems
+    costToolInputRows: costToolInputRows,
+    costToolInputSheetXml: costToolInputSheetXml
   };
 }
