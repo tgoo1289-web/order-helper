@@ -665,7 +665,8 @@ function buildStockLayout_(sh) {
   var start = 0;
   for (var i = 1; i <= STOCK_BASE.length; i++) {
     if (i === STOCK_BASE.length || blockLetter_(STOCK_BASE[i][0]) !== blockLetter_(STOCK_BASE[start][0])) {
-      var bg = blockLetter_(STOCK_BASE[start][0]) === 'U' ? '#f4f8fc' : '#ffffff';
+      var letter = blockLetter_(STOCK_BASE[start][0]);
+      var bg = letter === 'U' ? '#eaf2fb' : (letter === 'AC' ? '#f4f4f5' : '#ffffff');
       sh.getRange(STOCK_FIRST_ROW + start, 1, i - start, 7).setBackground(bg);
       start = i;
     }

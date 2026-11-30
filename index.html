@@ -522,6 +522,10 @@
   body.mode-stock .bottom-bar .btn-copy-all { display: none !important; }
   body.mode-stock .btn-sheet-main { display: block; }
   body.mode-stock .btn-reset { padding: 0 12px; font-size: 13px; }
+  /* 재고조사: 공유 시트 연동 상태 한 줄 */
+  .stock-sync { display: none; font-size: 11.5px; font-weight: 600; color: var(--sub); padding: 2px 6px 6px; letter-spacing: -0.2px; }
+  body.mode-stock .stock-sync { display: block; }
+  .stock-sync.err { color: #b45309; }
   .notice-text {
     margin: 0;
     font-size: 15px;
@@ -908,6 +912,7 @@
     <button class="search-clear" id="searchClear">✕</button>
   </div>
   <div class="tabs" id="tabs"></div>
+  <div class="stock-sync" id="stockSyncNote"></div>
 </header>
 
 <main id="listContainer"></main>
@@ -1409,6 +1414,202 @@ async function loadTasksFromSheet(opts = {}) {
   }
 }
 
+// ── 재고조사 수량 시트 공유 (공유 시트 '재고조사' 탭) ──────────────
+// 원가툴 2.매출원가표 순서로 깔린 표에 입력수량·단위·환산수량만 채운다.
+// 원가툴에 없는 품목은 시트 아래 '추가 품목' 구역에 따로 모인다.
+const STOCK_SYNC_FLAG_KEY = "daru_stock_sheet_synced_v1";
+const stockSync = {
+  migrated: localStorage.getItem(STOCK_SYNC_FLAG_KEY) === "1",
+  loading: false,
+  pending: [],
+  flushing: false,
+  needReload: false,
+  rev: 0,
+  error: "",
+  saved: ""
+};
+
+// 품목 하나 → 시트에 보낼 한 줄 (원가툴 칸·기준 단위·환산수량 포함)
+function stockSheetRow(it, entry) {
+  const map = COST_TOOL_CELLS[it.group + "|" + it.name];
+  const qty = Math.max(0, Number(entry && entry.qty) || 0);
+  const unit = (entry && entry.unit) || "";
+  const base = map ? String(map[2] || "") : "";
+  return {
+    group: it.group,
+    vendor: it.vendor || it.group,
+    name: it.name,
+    qty: qty,
+    unit: unit,
+    cell: map ? String(map[0] || "") : "",
+    base: base,
+    converted: map ? costToolConvertQty(qty, unit, base) : ""
+  };
+}
+
+function noteStockChange(op) {
+  stockSync.rev++;
+  if (op) queueStockOp(op);
+  renderStockSyncNote();
+}
+
+function queueStockOp(payload) {
+  if (!/\/exec$/.test(SHEET_ENDPOINT)) return;
+  const q = stockSync.pending;
+  const i = q.findIndex(p => p.action === "update_stock" &&
+    (payload.cell ? p.cell === payload.cell : (!p.cell && p.group === payload.group && p.name === payload.name)));
+  if (i >= 0) q[i] = payload;
+  else q.push(payload);
+  scheduleStockFlush();
+}
+
+let stockFlushTimer = null;
+function scheduleStockFlush() {
+  clearTimeout(stockFlushTimer);
+  stockFlushTimer = setTimeout(() => { stockFlushTimer = null; flushStockOps(); }, 700);
+  renderStockSyncNote();
+}
+
+async function flushStockOps(quiet) {
+  if (stockFlushTimer) { clearTimeout(stockFlushTimer); stockFlushTimer = null; }
+  if (stockSync.flushing) return stockSync.pending.length === 0;
+  stockSync.flushing = true;
+  let ok = true;
+  try {
+    while (stockSync.pending.length) {
+      const op = stockSync.pending[0];
+      let out;
+      try {
+        out = await sheetPost(op);
+      } catch (err) {
+        console.error(err);
+        stockSync.error = "재고조사를 시트에 저장하지 못했어요";
+        ok = false;
+        break;
+      }
+      stockSync.pending.shift();
+      if (out && out.ok) {
+        stockSync.error = "";
+        if (out.updated) stockSync.saved = out.updated;
+        continue;
+      }
+      stockSync.error = (out && out.error) || "저장 실패";
+      if (out && out.missing) stockSync.needReload = true;
+    }
+  } finally {
+    stockSync.flushing = false;
+    renderStockSyncNote();
+    if (!ok && !quiet && isStock()) showToast("재고조사 공유가 잠시 지연되고 있어요");
+  }
+  if (stockSync.needReload) {
+    stockSync.needReload = false;
+    if (!stockSync.loading) loadStockFromSheet({ quiet: true });
+  }
+  return ok;
+}
+
+// 시트에서 받은 표 → 이 폰의 재고 수량 (원가툴 칸 기준으로 맞춘다)
+function applySheetStock(data) {
+  const rows = (data && data.rows) || [];
+  const extras = (data && data.extras) || [];
+  const byCell = {};
+  rows.forEach(r => {
+    const c = String(r.cell || "").toUpperCase();
+    if (c) byCell[c] = r;
+  });
+
+  const next = {};
+  items.forEach(it => {
+    const map = COST_TOOL_CELLS[it.group + "|" + it.name];
+    if (!map) return;
+    const r = byCell[String(map[0]).toUpperCase()];
+    const q = r ? Math.max(0, Number(r.qty) || 0) : 0;
+    if (q > 0) next[it.id] = { qty: q, unit: String(r.unit || "") };
+  });
+
+  let added = 0;
+  extras.forEach(r => {
+    const name = String(r.name || "").trim();
+    if (!name) return;
+    const group = String(r.group || "").trim();
+    let it = items.find(x => x.name === name && x.group === group) || items.find(x => x.name === name);
+    if (!it) {
+      it = { id: `${group || "기타"}_${name}_sheet`, group: group || "기타", vendor: String(r.vendor || group), name: name };
+      items.push(it);
+      added++;
+    }
+    const q = Math.max(0, Number(r.qty) || 0);
+    if (q > 0) next[it.id] = { qty: q, unit: String(r.unit || "") };
+  });
+
+  Object.keys(stockQtys).forEach(k => delete stockQtys[k]);
+  Object.keys(next).forEach(k => { stockQtys[k] = next[k]; });
+  saveState();
+  if (added || isStock()) renderAll();
+}
+
+async function loadStockFromSheet(opts = {}) {
+  if (!/\/exec$/.test(SHEET_ENDPOINT)) return;
+  if (stockSync.loading) return;
+  stockSync.loading = true;
+  renderStockSyncNote();
+  const revAtStart = stockSync.rev;
+  try {
+    if (!(await flushStockOps(true))) return;
+    let data = ((await sheetGet("stock")).stock) || {};
+
+    if (!stockSync.migrated) {
+      // 이 폰에만 있던 수량은 시트로 한 번 올린다 (시트에 이미 있는 품목은 그대로 둔다)
+      const localOnly = [];
+      const have = new Set();
+      (data.rows || []).forEach(r => { if (r.cell) have.add(String(r.cell).toUpperCase()); });
+      (data.extras || []).forEach(r => { if (Number(r.qty) > 0) have.add("n:" + r.group + "|" + r.name); });
+      items.forEach(it => {
+        const e = stockQtys[it.id];
+        if (!e || !(Number(e.qty) > 0)) return;
+        const row = stockSheetRow(it, e);
+        const key = row.cell ? row.cell.toUpperCase() : "n:" + row.group + "|" + row.name;
+        if (have.has(key)) return;
+        localOnly.push(row);
+      });
+      if (localOnly.length) {
+        const out = await sheetPost({ action: "save_stock", mode: "fill", rows: localOnly });
+        if (!out || !out.ok) throw new Error((out && out.error) || "올리기 실패");
+        data = ((await sheetGet("stock")).stock) || data;
+      }
+      localStorage.setItem(STOCK_SYNC_FLAG_KEY, "1");
+      stockSync.migrated = true;
+    }
+
+    // 불러오는 동안 내가 고친 게 있으면 그대로 두고 다음에 다시 맞춘다
+    if (stockSync.rev === revAtStart && !stockSync.pending.length) {
+      applySheetStock(data);
+      stockSync.error = "";
+      stockSync.saved = data.updated || stockSync.saved;
+    }
+  } catch (err) {
+    console.error(err);
+    stockSync.error = "재고조사 공유를 불러오지 못했어요";
+    if (!opts.quiet && isStock()) showToast("재고조사 공유를 불러오지 못했어요");
+  } finally {
+    stockSync.loading = false;
+    renderStockSyncNote();
+  }
+}
+
+function renderStockSyncNote() {
+  const el = document.getElementById("stockSyncNote");
+  if (!el || !isStock()) return;
+  let text;
+  if (stockSync.loading) text = "공유 시트에서 불러오는 중…";
+  else if (stockSync.flushing || stockSync.pending.length) text = "공유 시트에 저장 중…";
+  else if (stockSync.error) text = "공유 지연 · 눌러서 다시";
+  else if (stockSync.saved) text = `공유 시트 연동 · 마지막 저장 ${stockSync.saved}`;
+  else text = "공유 시트와 연동 중…";
+  el.textContent = text;
+  el.classList.toggle("err", !!stockSync.error && !stockSync.loading);
+}
+
 function getEntry(id) {
   return qtysRef()[id] || { qty: 0, unit: "" };
 }
@@ -1424,6 +1625,10 @@ function setQty(id, qty, unit) {
   }
   saveState();
   renderAll();
+  if (isStock()) {
+    const it = items.find(x => x.id === id);
+    if (it) noteStockChange(Object.assign({ action: "update_stock" }, stockSheetRow(it, getEntry(id))));
+  }
 }
 
 function showToast(msg) {
@@ -1598,11 +1803,18 @@ function renderList() {
       delBtn.textContent = "✕";
       delBtn.onclick = () => {
         if (confirm(`'${it.name}' 품목을 목록에서 삭제할까요?`)) {
+          const map = COST_TOOL_CELLS[it.group + "|" + it.name];
+          const gone = { group: it.group, vendor: it.vendor, name: it.name, cell: map ? String(map[0] || "") : "" };
           items = items.filter(x => x.id !== it.id);
           delete orderQtys[it.id];
           delete stockQtys[it.id];
           saveState();
           renderAll();
+          if (isStock()) {
+            stockSync.pending = stockSync.pending.filter(p =>
+              !(p.action === "update_stock" && (gone.cell ? p.cell === gone.cell : (!p.cell && p.name === gone.name))));
+            noteStockChange({ action: "delete_stock", group: gone.group, vendor: gone.vendor, name: gone.name, cell: gone.cell });
+          }
         }
       };
 
@@ -1803,6 +2015,7 @@ function renderModeUi() {
   editBtn.classList.toggle("primary", editing);
   const searchEl = document.getElementById("searchInput");
   searchEl.placeholder = isTask() ? "작업 검색..." : "품목 또는 거래처 검색...";
+  renderStockSyncNote();
 }
 
 function setMode(next) {
@@ -1817,6 +2030,7 @@ function setMode(next) {
   renderModeUi();
   renderAll();
   if (isTask()) loadTasksFromSheet({ quiet: true });
+  if (isStock()) loadStockFromSheet({ quiet: true });
 }
 
 function renderAll() {
@@ -1877,6 +2091,10 @@ document.getElementById("btnReset").onclick = () => {
     saveState();
     renderAll();
     showToast("수량을 초기화했어요");
+    if (isStock()) {
+      stockSync.pending.length = 0;   // 아직 안 보낸 수량 변경은 버리고 시트도 0으로
+      noteStockChange({ action: "reset_stock" });
+    }
   }
 };
 
@@ -1887,6 +2105,12 @@ document.getElementById("btnCopyGroup").onclick = () => openPreview(activeGroup)
 document.getElementById("taskSummary").onclick = () => {
   if (!isTask() || taskSync.loading) return;
   loadTasksFromSheet();
+};
+
+// 재고조사 연동 줄을 누르면 시트에서 최신 수량을 다시 받아 온다
+document.getElementById("stockSyncNote").onclick = () => {
+  if (!isStock() || stockSync.loading) return;
+  loadStockFromSheet();
 };
 
 // ── 미리보기 모달 (복사는 모달에서 한 번 더) ──
@@ -2416,14 +2640,35 @@ renderModeUi();
 renderHeaderDate();
 renderAll();
 loadTasksFromSheet({ quiet: true });   // 다른 사람이 바꾼 작업 목록을 조용히 먼저 받아 둔다
+loadStockFromSheet({ quiet: true });   // 재고조사 수량도 공유 시트 기준으로 먼저 맞춰 둔다
 
 // 다른 앱에서 돌아올 때도 최신 작업 목록을 맞춘다
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState !== "visible" || !isTask()) return;
+  if (document.visibilityState !== "visible") {
+    if (stockSync.pending.length) flushStockOps(true);
+    return;
+  }
   const el = document.activeElement;
   if (el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) return;
   if (document.body.classList.contains("edit-mode")) return;
-  loadTasksFromSheet({ quiet: true });
+  if (isTask()) loadTasksFromSheet({ quiet: true });
+  else if (isStock()) loadStockFromSheet({ quiet: true });
+});
+
+// 재고조사 탭을 열어 둔 동안 다른 폰의 입력을 20초마다 조용히 받아 온다
+setInterval(() => {
+  if (document.hidden || !isStock() || stockSync.loading) return;
+  if (stockSync.flushing || stockSync.pending.length) return;
+  const el = document.activeElement;
+  if (el && /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName)) return;
+  if (document.body.classList.contains("edit-mode")) return;
+  loadStockFromSheet({ quiet: true });
+}, 20000);
+
+window.addEventListener("focus", () => {
+  if (document.hidden || !isStock() || stockSync.loading) return;
+  if (stockSync.flushing || stockSync.pending.length) return;
+  loadStockFromSheet({ quiet: true });
 });
 </script>
 </body>
