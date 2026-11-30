@@ -510,6 +510,12 @@
     cursor: pointer;
   }
   body.mode-stock .btn-stock-extra.show { display: inline-flex; align-items: center; }
+  /* '추가품목' 버튼이 함께 보일 때는 엑셀 버튼을 한 줄에 들어가게 줄인다 */
+  body.mode-stock .btn-stock-extra.show + .btn-sheet-main {
+    font-size: 13px;
+    padding: 0 6px;
+    white-space: nowrap;
+  }
   /* 하단 액션바 버튼만 숨긴다 — 모달 안의 '추가하기'·'복사하기'는 숨기지 않는다 */
   body.mode-stock .bottom-bar .btn-preview,
   body.mode-stock .bottom-bar .btn-group-copy,
