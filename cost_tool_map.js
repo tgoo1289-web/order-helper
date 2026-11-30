@@ -125,6 +125,33 @@ var COST_TOOL_CELLS = {
   "육류|한우대창": ["M6", "한우대창", "1kg"],
 };
 
+/* 기준 단위 문자열("1kg"·"400g"·"1.8L"·"20ea" …)을 같은 계열·같은 기준량으로 읽는다.
+   숫자로 시작하고 g/kg(무게) 이나 ml/L(부피) 인 경우만 환산 대상이다. */
+function costToolBaseUnit(unit) {
+  var m = /^([0-9]+(?:\.[0-9]+)?)\s*(kg|g|ml|l)$/i.exec(String(unit === null || unit === undefined ? "" : unit).trim());
+  if (!m) return null;
+  var n = Number(m[1]), u = m[2].toLowerCase();
+  if (!isFinite(n) || n <= 0) return null;
+  if (u === "kg") return { kind: "w", base: n * 1000 };
+  if (u === "g") return { kind: "w", base: n };
+  if (u === "l") return { kind: "v", base: n * 1000 };
+  return { kind: "v", base: n };
+}
+
+/* 입력 수량·단위를 원가툴 기준 단위로 환산한다.
+   환산하지 않는 경우(단위 미선택·개/팩/박스 등, 기준과 계열이 다른 경우,
+   기준 단위에 숫자가 없는 경우)는 입력 그대로 돌려준다. */
+function costToolConvertQty(qty, inputUnit, refUnit) {
+  var iu = String(inputUnit === null || inputUnit === undefined ? "" : inputUnit).trim().toLowerCase();
+  if (iu !== "g" && iu !== "kg" && iu !== "ml" && iu !== "l") return qty;
+  var ref = costToolBaseUnit(refUnit);
+  if (!ref) return qty;
+  var inputKind = (iu === "g" || iu === "kg") ? "w" : "v";
+  if (inputKind !== ref.kind) return qty;
+  var inputBase = (iu === "kg" || iu === "l") ? qty * 1000 : qty;
+  return Math.round((inputBase / ref.base) * 1000) / 1000;
+}
+
 /* 재고조사 입력값 → 원가툴 셀 값 */
 function buildCostToolValues(items, stockQtys) {
   var out = {}, missing = [], zero = [];
@@ -136,7 +163,9 @@ function buildCostToolValues(items, stockQtys) {
     var entry = stockQtys[it.id] || {};
     var q = Number(entry.qty);
     if (!isFinite(q) || q <= 0) { zero.push(it.name); continue; }  // 0·미입력은 건드리지 않음
-    out[map[0]] = { qty: q, name: map[1] };   // name 은 파일 구조 확인용(엉뚱한 칸 방지)
+    // 단위를 바꿔 적었으면(예: 1kg 기준에 500g) 원가툴 기준 단위로 환산해 적는다
+    var conv = costToolConvertQty(q, entry.unit, map[2]);
+    out[map[0]] = { qty: conv, name: map[1] };   // name 은 파일 구조 확인용(엉뚱한 칸 방지)
   }
   return { values: out, missing: missing, zero: zero };
 }
