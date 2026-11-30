@@ -44,7 +44,6 @@ var TASK_HEADER = ['id', '작업명', '작업량', '단위', '체크', '갱신']
 var TASK_NAME_MAX = 60;
 
 var STOCK_SHEET = '재고조사';
-var STOCK_HEAD = ['블록/셀', '거래처', '품목명', '입력수량', '입력단위', '원가툴 기준', '환산수량'];
 /* 원가툴 '2.매출원가표' 재고 칸 순서 (M 블록 → U 블록 → AC 블록, 행 순서)
    [셀, 구분, 거래처, 품목명, 원가툴 기준] */
 var STOCK_BASE = [
@@ -170,28 +169,40 @@ var STOCK_BASE = [
   ['AC38', '식용유/김', '식용유', '식용유', '18L'],
   ['AC39', '식용유/김', '만전김', '생김실채', '100g']
 ];
-var STOCK_FIRST_ROW = 2;
-var STOCK_LAST_ROW = STOCK_FIRST_ROW + STOCK_BASE.length - 1;
-var STOCK_EXTRA_BAND_ROW = STOCK_LAST_ROW + 2;
-var STOCK_EXTRA_HEAD_ROW = STOCK_EXTRA_BAND_ROW + 1;
-var STOCK_EXTRA_FIRST_ROW = STOCK_EXTRA_HEAD_ROW + 1;
-var STOCK_EXTRA_LABEL = '📌 원가툴 미포함 추가 품목 (원가툴 2.매출원가표에 없는 품목 — 여기에 따로 모음)';
-var STOCK_EXTRA_HEAD = ['구분', '거래처', '품목명', '입력수량', '입력단위'];
+
+var STOCK_HEAD = ['블록/셀', '거래처', '품목명', '환산수량(원가툴용)', '원가툴 기준', '입력수량(원본)', '입력단위'];
+var STOCK_COL = { cell: 1, vendor: 2, name: 3, conv: 4, base: 5, qty: 6, unit: 7 };
+var STOCK_LAYOUT_VERSION = '2';
+var STOCK_LAYOUT_CELL = 'Z1';          // 레이아웃 판 표시 (표 밖)
+var STOCK_EXTRA_MARK = '📌 원가툴 미포함';
+var STOCK_EXTRA_LABEL = STOCK_EXTRA_MARK + ' 추가 품목 (원가툴 2.매출원가표에 없는 품목 — 여기에 따로 모음)';
+var STOCK_EXTRA_HEAD = ['구분', '거래처', '품목명', '—', '—', '입력수량', '입력단위'];
 var STOCK_NOTE_CELL = 'I1';
+
+/* 구역 안에서 원가툴 행 번호가 비는 자리 (앱 목록에 없는 품목 / 빈 줄)
+   → 회색 자리 줄로 넣어 붙여넣기 할 때 행이 밀리지 않게 한다. */
+var STOCK_FILL = {
+  '청량': [['M20', '현미식초'], ['M21', '연두'], ['M22', '우유']],
+  '수산': [['U29', '카다이프새우'], ['U30', '']],
+  '인터넷발주': [['AC8', '잠봉'], ['AC9', '타카나']],
+  '주류/음료': [['AC27', '아사히 생']]
+};
+
+
 
 function doGet(e) {
   try {
     var action = (e && e.parameter && e.parameter.action) || '';
     if (action === 'notices' || action === 'list_notices') {
-      return out_({ ok: true, service: 'order-helper', version: 5, notices: readNotices_() });
+      return out_({ ok: true, service: 'order-helper', version: 7, notices: readNotices_() });
     }
     if (action === 'tasks' || action === 'list_tasks' || action === 'getTasks') {
-      return out_({ ok: true, service: 'order-helper', version: 5, tasks: readTasks_() });
+      return out_({ ok: true, service: 'order-helper', version: 7, tasks: readTasks_() });
     }
     if (action === 'stock' || action === 'list_stock' || action === 'getStock') {
-      return out_({ ok: true, service: 'order-helper', version: 5, stock: readStock_() });
+      return out_({ ok: true, service: 'order-helper', version: 7, stock: readStock_() });
     }
-    return out_({ ok: true, service: 'order-helper', version: 5 });
+    return out_({ ok: true, service: 'order-helper', version: 7 });
   } catch (err) {
     return out_({ ok: false, error: String(err) });
   }
@@ -626,69 +637,215 @@ function stockSheet_(create) {
   return sh;
 }
 
-function ensureStockLayout_(sh) {
-  var a1 = String(sh.getRange(1, 1).getValue() == null ? '' : sh.getRange(1, 1).getValue()).trim();
-  if (a1 === STOCK_HEAD[0] && sh.getLastRow() >= STOCK_LAST_ROW) return;
-  if (a1 && a1 !== STOCK_HEAD[0]) return;   // 다른 내용이 있는 탭은 건드리지 않는다
-  buildStockLayout_(sh);
+/* 구역(=품목 구분) 순서대로 묶기 — STOCK_BASE 순서 그대로 */
+function stockGroups_() {
+  var out = [];
+  var cur = null;
+  for (var i = 0; i < STOCK_BASE.length; i++) {
+    var b = STOCK_BASE[i];
+    if (!cur || cur.name !== b[1]) {
+      cur = { name: b[1], items: [], fills: STOCK_FILL[b[1]] || [] };
+      out.push(cur);
+    }
+    cur.items.push(b);
+  }
+  return out;
 }
 
+function cellRowNum_(cell) {
+  var m = /(\d+)$/.exec(String(cell || ''));
+  return m ? Number(m[1]) : 0;
+}
+
+/* ── 레이아웃 판 확인 → 옛 판이면 값 보존하고 다시 그리기 ── */
+function ensureStockLayout_(sh) {
+  var a1 = String(sh.getRange(1, 1).getDisplayValue() == null ? '' : sh.getRange(1, 1).getDisplayValue()).trim();
+  if (a1 && a1 !== STOCK_HEAD[0]) return;          // 다른 내용이 있는 탭은 건드리지 않는다
+  var ver = String(sh.getRange(STOCK_LAYOUT_CELL).getDisplayValue() == null ? '' : sh.getRange(STOCK_LAYOUT_CELL).getDisplayValue()).trim();
+  if (a1 === STOCK_HEAD[0] && ver === 'LAYOUT ' + STOCK_LAYOUT_VERSION) return;
+  rebuildStockLayout_(sh);
+}
+
+/* 지금 탭에 적힌 수량·단위·환산·추가 품목을 읽어 두고 → 새 레이아웃으로 다시 그림 */
+function rebuildStockLayout_(sh) {
+  var saved = readStockRaw_(sh);
+  buildStockLayout_(sh);
+  applyStockRaw_(sh, saved);
+  SpreadsheetApp.flush();
+}
+
+/* 어느 판이든 읽히도록: 1행 머리글에서 열 위치를 찾아 값만 뽑는다 */
+function readStockRaw_(sh) {
+  var last = Math.max(sh.getLastRow(), 1);
+  var head = sh.getRange(1, 1, 1, 7).getDisplayValues()[0];
+  var cQty = -1, cUnit = -1, cConv = -1;
+  for (var c = 0; c < head.length; c++) {
+    var h = String(head[c] == null ? '' : head[c]);
+    if (cQty < 0 && h.indexOf('입력수량') === 0) cQty = c + 1;
+    if (cUnit < 0 && h.indexOf('입력단위') === 0) cUnit = c + 1;
+    if (cConv < 0 && h.indexOf('환산수량') === 0) cConv = c + 1;
+  }
+  if (cQty < 0) cQty = 4;
+  if (cUnit < 0) cUnit = 5;
+  if (cConv < 0) cConv = 7;
+
+  var scan = stockScan_(sh);
+  var vals = sh.getRange(1, 1, last, 7).getDisplayValues();
+  var cells = {};
+  for (var key in scan.cellRow) {
+    var row = scan.cellRow[key];
+    var v = vals[row - 1] || [];
+    var qty = Number(String(v[cQty - 1] || '').replace(/,/g, ''));
+    var conv = Number(String(v[cConv - 1] || '').replace(/,/g, ''));
+    cells[key] = {
+      qty: isFinite(qty) ? qty : '',
+      unit: String(v[cUnit - 1] == null ? '' : v[cUnit - 1]).trim(),
+      conv: isFinite(conv) ? conv : ''
+    };
+  }
+  var extras = readStockExtras_(sh);
+  var note = String(sh.getRange(STOCK_NOTE_CELL).getDisplayValue() == null ? '' : sh.getRange(STOCK_NOTE_CELL).getDisplayValue()).trim();
+  return { cells: cells, extras: extras, note: note };
+}
+
+function applyStockRaw_(sh, saved) {
+  var scan = stockScan_(sh);
+  for (var key in saved.cells) {
+    var row = scan.cellRow[key];
+    if (!row) continue;                              // 원가툴에 없는 자리면 건너뜀
+    var v = saved.cells[key];
+    if (!(Number(v.qty) > 0)) continue;
+    var conv = (v.conv === '' || v.conv == null) ? '' : v.conv;
+    sh.getRange(row, STOCK_COL.conv, 1, 1).setValue(conv);               // 환산수량
+    sh.getRange(row, STOCK_COL.qty, 1, 1).setValue(v.qty);               // 입력수량
+    sh.getRange(row, STOCK_COL.unit, 1, 1).setValue(v.unit);             // 입력단위
+  }
+  if (saved.extras && saved.extras.length) renderStockExtras_(sh, saved.extras);
+  if (saved.note) sh.getRange(STOCK_NOTE_CELL).setValue(saved.note).setFontSize(9).setFontColor('#6b7280');
+}
+
+/* ── 레이아웃 그리기 ── */
 function buildStockLayout_(sh) {
+  STOCK_SCAN_CACHE = null;
   sh.clear();
   sh.setHiddenGridlines(false);
+
   var head = sh.getRange(1, 1, 1, 7);
   head.setValues([STOCK_HEAD])
     .setFontWeight('bold')
     .setBackground('#d1d5db')
+    .setFontColor('#111827')
     .setHorizontalAlignment('center')
-    .setVerticalAlignment('middle');
-  sh.setRowHeight(1, 30);
+    .setVerticalAlignment('middle')
+    .setFontSize(10);
+  sh.setRowHeight(1, 32);
   sh.setFrozenRows(1);
 
-  var widths = [72, 96, 168, 84, 72, 92, 84];
-  for (var c = 0; c < widths.length; c++) sh.setColumnWidth(c + 1, widths[c]);
-  sh.setColumnWidth(9, 210);
+  var widths = [64, 96, 176, 112, 88, 92, 74];
+  for (var w = 0; w < widths.length; w++) sh.setColumnWidth(w + 1, widths[w]);
+  sh.setColumnWidth(9, 300);
 
-  var vals = STOCK_BASE.map(function (r) { return [r[0], r[2], r[3], '', '', r[4], '']; });
-  var body = sh.getRange(STOCK_FIRST_ROW, 1, vals.length, 7);
-  body.setValues(vals);
-  body.setVerticalAlignment('middle');
-  sh.getRange(STOCK_FIRST_ROW, 1, vals.length, 1).setHorizontalAlignment('center');
-  sh.getRange(STOCK_FIRST_ROW, 2, vals.length, 2).setHorizontalAlignment('left');
-  sh.getRange(STOCK_FIRST_ROW, 4, vals.length, 3).setHorizontalAlignment('center');
-  sh.getRange(STOCK_FIRST_ROW, 4, vals.length, 1).setHorizontalAlignment('right');
-  sh.getRange(STOCK_FIRST_ROW, 7, vals.length, 1).setHorizontalAlignment('right');
-  sh.getRange(STOCK_FIRST_ROW, 4, vals.length, 1).setNumberFormat('#,##0.###');
-  sh.getRange(STOCK_FIRST_ROW, 7, vals.length, 1).setNumberFormat('#,##0.###');
+  var groups = stockGroups_();
+  var row = 2;
+  for (var g = 0; g < groups.length; g++) {
+    var grp = groups[g];
+    var entries = [];
+    grp.items.forEach(function (it) {
+      entries.push({ cell: it[0], row: cellRowNum_(it[0]), kind: 'item', vendor: it[2], name: it[3], base: it[4] });
+    });
+    grp.fills.forEach(function (f) {
+      entries.push({ cell: f[0], row: cellRowNum_(f[0]), kind: 'fill', vendor: '', name: f[1], base: '' });
+    });
+    entries.sort(function (a, b) { return a.row - b.row; });
+    var first = entries[0], lastE = entries[entries.length - 1];
 
-  // M · U · AC 블록마다 살짝 다른 바탕색 — 점장님이 블록 경계를 한눈에
-  var start = 0;
-  for (var i = 1; i <= STOCK_BASE.length; i++) {
-    if (i === STOCK_BASE.length || blockLetter_(STOCK_BASE[i][0]) !== blockLetter_(STOCK_BASE[start][0])) {
-      var letter = blockLetter_(STOCK_BASE[start][0]);
-      var bg = letter === 'U' ? '#eaf2fb' : (letter === 'AC' ? '#f4f4f5' : '#ffffff');
-      sh.getRange(STOCK_FIRST_ROW + start, 1, i - start, 7).setBackground(bg);
-      start = i;
+    /* 소제목 */
+    var band = sh.getRange(row, 1, 1, 7);
+    band.breakApart();
+    band.merge()
+      .setValue('▶ ' + grp.name + ' · ' + grp.items.length + '품목   (원가툴 ' + first.cell + ' ~ ' + lastE.cell + ' · D열 복사 → ' + first.cell + '에 붙여넣기)')
+      .setBackground('#dbe7f5')
+      .setFontColor('#134074')
+      .setFontWeight('bold')
+      .setFontSize(10)
+      .setHorizontalAlignment('left')
+      .setVerticalAlignment('middle');
+    sh.setRowHeight(row, 28);
+    sh.getRange(row, 1, 1, 7).setBorder(null, null, true, null, null, null, '#b6c6dd', SpreadsheetApp.BorderStyle.SOLID);
+    row++;
+
+    var start = row;
+    var vals = entries.map(function (e) {
+      return [e.cell, e.vendor || '', e.kind === 'fill' ? (e.name ? e.name : '(원가툴 빈 줄)') : e.name, '', e.base || '', '', ''];
+    });
+    sh.getRange(start, 1, vals.length, 7).setValues(vals);
+    sh.setRowHeights(start, vals.length, 27);
+
+    var block = sh.getRange(start, 1, vals.length, 7);
+    block
+      .setVerticalAlignment('middle')
+      .setBorder(true, true, true, true, true, true, '#cbd5e1', SpreadsheetApp.BorderStyle.SOLID);
+    sh.getRange(start, 1, vals.length, 1).setHorizontalAlignment('center').setFontColor('#374151');
+    sh.getRange(start, 2, vals.length, 2).setHorizontalAlignment('left');
+    sh.getRange(start, 4, vals.length, 1).setHorizontalAlignment('right').setNumberFormat('#,##0.###');
+    sh.getRange(start, 5, vals.length, 1).setHorizontalAlignment('center').setFontColor('#6b7280');
+    sh.getRange(start, 6, vals.length, 1).setHorizontalAlignment('right').setNumberFormat('#,##0.###');
+    sh.getRange(start, 7, vals.length, 1).setHorizontalAlignment('center');
+
+    /* 회색 자리 줄 (원가툴에만 있는 행) */
+    for (var e2 = 0; e2 < entries.length; e2++) {
+      if (entries[e2].kind !== 'fill') continue;
+      var fr = start + e2;
+      sh.getRange(fr, 1, 1, 7).setBackground('#f3f4f6');
+      sh.getRange(fr, 1, 1, 3).setFontColor('#9aa3ad').setFontStyle('italic');
+      sh.getRange(fr, 3).setValue(entries[e2].name ? entries[e2].name + ' (원가툴만)' : '(원가툴 빈 줄)');
+    }
+    row = start + vals.length;
+
+    /* 구역 사이 빈 줄 */
+    if (g < groups.length - 1) {
+      sh.setRowHeight(row, 12);
+      row++;
     }
   }
 
-  sh.getRange(STOCK_FIRST_ROW, 1, vals.length, 7)
-    .setBorder(true, true, true, true, true, true, '#c7cdd4', SpreadsheetApp.BorderStyle.SOLID);
+  /* 표 오른쪽 안내 */
+  sh.getRange(STOCK_NOTE_CELL).setValue('마지막 수정: —').setFontSize(9).setFontColor('#6b7280');
+  sh.getRange('I2').setValue('👇 이 표는 앱 재고조사와 실시간으로 이어집니다').setFontSize(9).setFontColor('#9ca3af');
+  sh.getRange('I3').setValue("복붙 방법: 구역마다 D열(환산수량)만 긁어 복사 → 원가툴 '2.매출원가표'의 같은 셀(예: M4)에 붙여넣기")
+    .setFontSize(9).setFontColor('#2563eb').setFontWeight('bold');
+  sh.getRange('I4').setValue("회색 이탤릭 줄 = 원가툴에만 있고 앱 목록에는 없는 품목 자리 (행이 밀리지 않게 넣어 둔 빈 줄)")
+    .setFontSize(9).setFontColor('#9ca3af');
+  sh.getRange('I5').setValue("'블록/셀' = 원가툴 '2.매출원가표'의 재고 칸 (M·U·AC 블록)")
+    .setFontSize(9).setFontColor('#9ca3af');
 
-  // 표 오른쪽 안내 (표 밖)
-  sh.getRange(STOCK_NOTE_CELL).setValue('마지막 수정: —')
-    .setFontSize(9).setFontColor('#6b7280');
-  sh.getRange('I3').setValue("셀 = 원가툴 '2.매출원가표'의 재고 칸")
-    .setFontSize(9).setFontColor('#9ca3af');
-  sh.getRange('I4').setValue('환산수량 = 원가툴 기준 단위로 환산한 값')
-    .setFontSize(9).setFontColor('#9ca3af');
+  sh.getRange(STOCK_LAYOUT_CELL).setValue('LAYOUT ' + STOCK_LAYOUT_VERSION).setFontSize(8).setFontColor('#ffffff');
 
   renderStockExtras_(sh, []);
 }
 
-function blockLetter_(cell) {
-  var m = /^([A-Z]+)/.exec(String(cell || '').toUpperCase());
-  return m ? m[1] : '';
+/* ── A열을 훑어 '셀 코드 → 행 번호'와 노란 띠 행을 찾는다 ── */
+var STOCK_SCAN_CACHE = null;
+function stockScan_(sh) {
+  if (STOCK_SCAN_CACHE) return STOCK_SCAN_CACHE;
+  var last = Math.max(sh.getLastRow(), 1);
+  var vals = sh.getRange(1, 1, last, 1).getDisplayValues();
+  var scan = { cellRow: {}, bandRow: 0, lastRow: last };
+  for (var i = 0; i < vals.length; i++) {
+    var s = String(vals[i][0] == null ? '' : vals[i][0]).trim();
+    if (!s) continue;
+    if (s.indexOf(STOCK_EXTRA_MARK) === 0) { scan.bandRow = i + 1; break; }
+    var m = /^([A-Z]{1,3}\d{1,4})$/.exec(s.toUpperCase());
+    if (m && !scan.cellRow[m[1]]) scan.cellRow[m[1]] = i + 1;
+  }
+  STOCK_SCAN_CACHE = scan;
+  return scan;
+}
+
+function stockRowOf_(sh, cell) {
+  var scan = stockScan_(sh);
+  var r = scan.cellRow[String(cell || '').toUpperCase()];
+  return r || 0;
 }
 
 var STOCK_CELL_INDEX = null;
@@ -706,55 +863,83 @@ function touchStockNote_(sh, stamp) {
     .setFontSize(9).setFontColor('#6b7280');
 }
 
-/* 원가툴에 없는 품목 구역 다시 그리기 (표 맨 아래) */
+/* ── 원가툴 미포함 추가 품목 구역 (표 맨 아래, 빈 줄 2행 띄고 노란 띠) ── */
 function renderStockExtras_(sh, extras) {
+  var scan = stockScan_(sh);
   var last = sh.getLastRow();
-  if (last >= STOCK_EXTRA_BAND_ROW) {
-    sh.deleteRows(STOCK_EXTRA_BAND_ROW, last - STOCK_EXTRA_BAND_ROW + 1);
+  var bandRow = scan.bandRow;
+  if (!bandRow) {
+    bandRow = last + 3;                 // 표 끝 + 빈 줄 2행
+    STOCK_SCAN_CACHE = null;
+  } else if (last >= bandRow) {
+    sh.deleteRows(bandRow, last - bandRow + 1);
+    STOCK_SCAN_CACHE = null;
   }
-  var band = sh.getRange(STOCK_EXTRA_BAND_ROW, 1, 1, 7);
+  var band = sh.getRange(bandRow, 1, 1, 7);
   band.breakApart();
   band.merge()
     .setValue(STOCK_EXTRA_LABEL)
     .setBackground('#fde68a')
+    .setFontColor('#7c4a03')
     .setFontWeight('bold')
+    .setFontSize(10)
     .setHorizontalAlignment('left')
     .setVerticalAlignment('middle');
-  sh.setRowHeight(STOCK_EXTRA_BAND_ROW, 26);
+  sh.setRowHeight(bandRow, 28);
 
-  sh.getRange(STOCK_EXTRA_HEAD_ROW, 1, 1, 5)
+  var headRow = bandRow + 1;
+  sh.getRange(headRow, 1, 1, 7)
     .setValues([STOCK_EXTRA_HEAD])
     .setFontWeight('bold')
     .setBackground('#f3f4f6')
-    .setHorizontalAlignment('center');
+    .setFontColor('#374151')
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle');
+  sh.setRowHeight(headRow, 26);
 
   if (!extras || !extras.length) return;
   var vals = extras.map(function (e) {
-    return [e.group || '', e.vendor || e.group || '', e.name || '', e.qty || '', e.unit || ''];
+    return [
+      e.group || '',
+      e.vendor || e.group || '',
+      e.name || '',
+      '',
+      '',
+      e.qty || '',
+      e.unit || ''
+    ];
   });
-  var rng = sh.getRange(STOCK_EXTRA_FIRST_ROW, 1, vals.length, 5);
+  var firstRow = headRow + 1;
+  var rng = sh.getRange(firstRow, 1, vals.length, 7);
   rng.setValues(vals);
   rng.setVerticalAlignment('middle');
-  sh.getRange(STOCK_EXTRA_FIRST_ROW, 3, vals.length, 1).setHorizontalAlignment('left');
-  sh.getRange(STOCK_EXTRA_FIRST_ROW, 4, vals.length, 1).setNumberFormat('#,##0.###');
-  rng.setBorder(true, true, true, true, true, true, '#c7cdd4', SpreadsheetApp.BorderStyle.SOLID);
+  rng.setBorder(true, true, true, true, true, true, '#cbd5e1', SpreadsheetApp.BorderStyle.SOLID);
+  sh.setRowHeights(firstRow, vals.length, 27);
+  sh.getRange(firstRow, 1, vals.length, 2).setHorizontalAlignment('center').setFontColor('#6b7280');
+  sh.getRange(firstRow, 3, vals.length, 1).setHorizontalAlignment('left');
+  sh.getRange(firstRow, 6, vals.length, 1).setHorizontalAlignment('right').setNumberFormat('#,##0.###');
+  sh.getRange(firstRow, 7, vals.length, 1).setHorizontalAlignment('center');
 }
 
 function readStockExtras_(sh) {
+  var scan = stockScan_(sh);
+  var bandRow = scan.bandRow;
+  if (!bandRow) return [];
+  var firstRow = bandRow + 2;
   var last = sh.getLastRow();
-  if (last < STOCK_EXTRA_FIRST_ROW) return [];
-  var vals = sh.getRange(STOCK_EXTRA_FIRST_ROW, 1, last - STOCK_EXTRA_FIRST_ROW + 1, 5).getValues();
+  if (last < firstRow) return [];
+  var vals = sh.getRange(firstRow, 1, last - firstRow + 1, 7).getValues();
   var out = [];
   for (var i = 0; i < vals.length; i++) {
     var name = String(vals[i][2] == null ? '' : vals[i][2]).trim();
     if (!name) continue;
-    var qty = Number(vals[i][3]);
+    var qty = Number(vals[i][5]);
     out.push({
       group: String(vals[i][0] == null ? '' : vals[i][0]).trim(),
       vendor: String(vals[i][1] == null ? '' : vals[i][1]).trim(),
       name: name,
       qty: isFinite(qty) ? qty : 0,
-      unit: String(vals[i][4] == null ? '' : vals[i][4]).trim()
+      unit: String(vals[i][6] == null ? '' : vals[i][6]).trim()
     });
   }
   return out;
@@ -764,15 +949,21 @@ function readStockExtras_(sh) {
 function readStock_(sh) {
   sh = sh || stockSheet_(false);
   if (!sh) return { rows: [], extras: [], updated: '', count: 0 };
+  var scan = stockScan_(sh);
+  var table = stockTableValues_(sh, scan);
   var rows = [];
-  var vals = sh.getRange(STOCK_FIRST_ROW, 1, STOCK_BASE.length, 7).getValues();
-  for (var i = 0; i < vals.length; i++) {
-    var qty = Number(vals[i][3]);
-    if (!isFinite(qty) || qty <= 0) continue;
+  for (var i = 0; i < STOCK_BASE.length; i++) {
     var b = STOCK_BASE[i];
+    var row = scan.cellRow[String(b[0]).toUpperCase()];
+    if (!row) continue;
+    var v = table[row - 2] || [];
+    var qty = Number(v[STOCK_COL.qty - 1]);
+    if (!isFinite(qty) || qty <= 0) continue;
     rows.push({
       cell: b[0], group: b[1], vendor: b[2], name: b[3],
-      qty: qty, unit: String(vals[i][4] == null ? '' : vals[i][4]).trim()
+      qty: qty,
+      unit: String(v[STOCK_COL.unit - 1] == null ? '' : v[STOCK_COL.unit - 1]).trim(),
+      converted: isFinite(Number(v[STOCK_COL.conv - 1])) ? Number(v[STOCK_COL.conv - 1]) : ''
     });
   }
   var extras = readStockExtras_(sh).filter(function (e) { return e.qty > 0; });
@@ -793,18 +984,18 @@ function applyStockUpdate_(sh, r, stamp) {
   var cell = String(r && r.cell != null ? r.cell : '').trim().toUpperCase();
 
   if (cell) {
-    var idx = stockIndexByCell_(cell);
-    if (idx < 0) return { ok: false, error: '원가툴 셀 없음: ' + cell };
-    var row = STOCK_FIRST_ROW + idx;
+    if (stockIndexByCell_(cell) < 0) return { ok: false, error: '원가툴 셀 없음: ' + cell };
+    var row = stockRowOf_(sh, cell);
+    if (!row) return { ok: false, error: '원가툴 셀 없음: ' + cell };
     if (qty <= 0) {
-      sh.getRange(row, 4, 1, 2).clearContent();
-      sh.getRange(row, 7).clearContent();
+      sh.getRange(row, STOCK_COL.conv, 1, 1).clearContent();
+      sh.getRange(row, STOCK_COL.qty, 1, 2).clearContent();
     } else {
       var conv = Number(r && r.converted);
       if (!isFinite(conv)) conv = qty;
-      sh.getRange(row, 4).setValue(qty);
-      sh.getRange(row, 5).setValue(unit);
-      sh.getRange(row, 7).setValue(conv);
+      sh.getRange(row, STOCK_COL.conv).setValue(conv);
+      sh.getRange(row, STOCK_COL.qty).setValue(qty);
+      sh.getRange(row, STOCK_COL.unit).setValue(unit);
     }
     touchStockNote_(sh, stamp);
     return { ok: true, cell: cell, qty: qty, unit: unit, removed: qty <= 0 };
@@ -870,7 +1061,6 @@ function saveStockAll_(body) {
     var sh = stockSheet_(true);
     var stamp = formatStamp_(new Date());
     if (mode === 'replace') {
-      // 넘어오지 않은 칸은 비운다
       clearStockQuantities_(sh);
       renderStockExtras_(sh, []);
     }
@@ -895,22 +1085,32 @@ function saveStockAll_(body) {
   }
 }
 
+function stockTableValues_(sh, scan) {
+  var n = Math.max((scan.lastRow || 1) - 1, 1);
+  return sh.getRange(2, 1, n, 7).getValues();
+}
+
 function readStockQtyKeys_(sh) {
   var out = {};
-  var vals = sh.getRange(STOCK_FIRST_ROW, 1, STOCK_BASE.length, 4).getValues();
-  for (var i = 0; i < vals.length; i++) {
-    var cell = String(vals[i][0] == null ? '' : vals[i][0]).trim().toUpperCase();
-    if (!cell) continue;
-    var q = Number(vals[i][3]);
-    out['c:' + cell] = isFinite(q) ? q : 0;
+  var scan = stockScan_(sh);
+  var table = stockTableValues_(sh, scan);
+  for (var i = 0; i < STOCK_BASE.length; i++) {
+    var key = String(STOCK_BASE[i][0]).toUpperCase();
+    var row = scan.cellRow[key];
+    if (!row) continue;
+    var q = Number((table[row - 2] || [])[STOCK_COL.qty - 1]);
+    out['c:' + key] = isFinite(q) ? q : 0;
   }
   readStockExtras_(sh).forEach(function (e) { out['n:' + e.group + '|' + e.name] = e.qty; });
   return out;
 }
 
 function clearStockQuantities_(sh) {
-  sh.getRange(STOCK_FIRST_ROW, 4, STOCK_BASE.length, 2).clearContent();
-  sh.getRange(STOCK_FIRST_ROW, 7, STOCK_BASE.length, 1).clearContent();
+  var scan = stockScan_(sh);
+  var first = 2;
+  var count = Math.max((scan.lastRow || 1) - first + 1, 1);
+  sh.getRange(first, STOCK_COL.conv, count, 1).clearContent();
+  sh.getRange(first, STOCK_COL.qty, count, 2).clearContent();
 }
 
 /* 초기화 — 입력수량·단위·환산수량만 비운다 (표·추가 품목 구역은 그대로) */
@@ -929,6 +1129,14 @@ function resetStock_() {
   } finally {
     lock.releaseLock();
   }
+}
+
+/* 유지보수용 — 편집기에서 한 번 실행하면 새 레이아웃으로 다시 그린다 (값은 그대로 옮김) */
+function stockRebuildNow() {
+  var sh = stockSheet_(false);
+  if (!sh) return '재고조사 탭 없음';
+  rebuildStockLayout_(sh);
+  return '재고조사 레이아웃 재구성 완료 · ' + readStock_(sh).count + '건';
 }
 
 /* ── 새 날짜 탭: 가장 최근 날짜 탭을 복제하고 수량·단위만 비운다 ── */
