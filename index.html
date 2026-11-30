@@ -437,6 +437,16 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+  /* 세로 flex 안에서는 .btn-copy-all의 flex: 1.5(가로 액션바용)가 높이를 0으로 눌러버리므로 되돌린다 */
+  .modal .btn-copy-all {
+    flex: none;
+    width: 100%;
+    min-height: 46px;
+    height: 46px;
   }
   .modal-title {
     font-size: 16px;
@@ -484,9 +494,10 @@
     cursor: pointer;
   }
   .btn-sheet-main:disabled { opacity: 0.6; cursor: default; }
-  body.mode-stock .btn-preview,
-  body.mode-stock .btn-group-copy,
-  body.mode-stock .btn-copy-all { display: none !important; }
+  /* 하단 액션바 버튼만 숨긴다 — 모달 안의 '추가하기'·'복사하기'는 숨기지 않는다 */
+  body.mode-stock .bottom-bar .btn-preview,
+  body.mode-stock .bottom-bar .btn-group-copy,
+  body.mode-stock .bottom-bar .btn-copy-all { display: none !important; }
   body.mode-stock .btn-sheet-main { display: block; }
   body.mode-stock .btn-reset { padding: 0 12px; font-size: 13px; }
   .notice-text {
@@ -716,10 +727,10 @@
 
   /* ── 작업 모드 ── */
   body.mode-task .tabs { display: none; }
-  body.mode-task .btn-copy-all,
-  body.mode-task .btn-group-copy,
-  body.mode-task .btn-sheet-main,
-  body.mode-task .btn-preview { display: none !important; }
+  body.mode-task .bottom-bar .btn-copy-all,
+  body.mode-task .bottom-bar .btn-group-copy,
+  body.mode-task .bottom-bar .btn-sheet-main,
+  body.mode-task .bottom-bar .btn-preview { display: none !important; }
   body.mode-task .btn-reset { padding: 0 12px; font-size: 13px; }
   .task-summary {
     display: none;
