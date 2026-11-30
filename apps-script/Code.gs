@@ -194,22 +194,22 @@ function doGet(e) {
   try {
     var action = (e && e.parameter && e.parameter.action) || '';
     if (action === 'notices' || action === 'list_notices') {
-      return out_({ ok: true, service: 'order-helper', version: 8, notices: readNotices_() });
+      return out_({ ok: true, service: 'order-helper', version: 9, notices: readNotices_() });
     }
     if (action === 'tasks' || action === 'list_tasks' || action === 'getTasks') {
-      return out_({ ok: true, service: 'order-helper', version: 8, tasks: readTasks_() });
+      return out_({ ok: true, service: 'order-helper', version: 9, tasks: readTasks_() });
     }
     if (action === 'stock' || action === 'list_stock' || action === 'getStock') {
       // 재구성 중인 시트를 반쯤 읽어 가지 않도록 읽기도 락 안에서
       var stockLock = LockService.getScriptLock();
       try { stockLock.waitLock(20000); } catch (lockErr) { }
       try {
-        return out_({ ok: true, service: 'order-helper', version: 8, stock: readStock_() });
+        return out_({ ok: true, service: 'order-helper', version: 9, stock: readStock_() });
       } finally {
         try { stockLock.releaseLock(); } catch (relErr) { }
       }
     }
-    return out_({ ok: true, service: 'order-helper', version: 8 });
+    return out_({ ok: true, service: 'order-helper', version: 9 });
   } catch (err) {
     return out_({ ok: false, error: String(err) });
   }
@@ -886,16 +886,32 @@ function touchStockNote_(sh, stamp) {
 
 /* ── 원가툴 미포함 추가 품목 구역 (표 맨 아래, 빈 줄 2행 띄고 노란 띠) ── */
 function renderStockExtras_(sh, extras) {
+  /* 행을 지우지 않는다: deleteRows로 시트의 최대 행이 줄면 bandRow·헤더·품목 줄 getRange가
+     "범위 좌표가 시트 크기를 벗어납니다"로 실패해 구역이 사라진 채 끝난다.
+     대신 (1) 기존 노란 띠 이하를 서식·병합까지 비우고 (2) 필요한 행을 먼저 확보한 뒤 쓴다. */
   var scan = stockScan_(sh);
-  var last = sh.getLastRow();
   var bandRow = scan.bandRow;
+  var need = (extras && extras.length) ? extras.length : 0;
+
   if (!bandRow) {
-    bandRow = last + 3;                 // 표 끝 + 빈 줄 2행
+    bandRow = Math.max(sh.getLastRow(), 1) + 3;   // 표 끝 + 빈 줄 2행
     STOCK_SCAN_CACHE = null;
-  } else if (last >= bandRow) {
-    sh.deleteRows(bandRow, last - bandRow + 1);
+  } else {
+    var maxR = sh.getMaxRows();
+    if (maxR >= bandRow) {
+      var oldRng = sh.getRange(bandRow, 1, maxR - bandRow + 1, 7);
+      oldRng.breakApart();
+      oldRng.clearContent();
+      oldRng.clearFormat();
+    }
     STOCK_SCAN_CACHE = null;
   }
+
+  var headRow = bandRow + 1;
+  var needLast = headRow + need;                  // 헤더 + 추가 품목
+  var maxRows = sh.getMaxRows();
+  if (maxRows < needLast) sh.insertRowsAfter(maxRows, needLast - maxRows);
+
   var band = sh.getRange(bandRow, 1, 1, 7);
   band.breakApart();
   band.merge()
@@ -908,7 +924,6 @@ function renderStockExtras_(sh, extras) {
     .setVerticalAlignment('middle');
   sh.setRowHeight(bandRow, 28);
 
-  var headRow = bandRow + 1;
   sh.getRange(headRow, 1, 1, 7)
     .setValues([STOCK_EXTRA_HEAD])
     .setFontWeight('bold')
@@ -918,7 +933,7 @@ function renderStockExtras_(sh, extras) {
     .setVerticalAlignment('middle');
   sh.setRowHeight(headRow, 26);
 
-  if (!extras || !extras.length) return;
+  if (!need) { STOCK_SCAN_CACHE = null; return; }
   var vals = extras.map(function (e) {
     return [
       e.group || '',
@@ -940,6 +955,7 @@ function renderStockExtras_(sh, extras) {
   sh.getRange(firstRow, 3, vals.length, 1).setHorizontalAlignment('left');
   sh.getRange(firstRow, 6, vals.length, 1).setHorizontalAlignment('right').setNumberFormat('#,##0.###');
   sh.getRange(firstRow, 7, vals.length, 1).setHorizontalAlignment('center');
+  STOCK_SCAN_CACHE = null;
 }
 
 function readStockExtras_(sh) {
