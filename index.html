@@ -1562,7 +1562,7 @@ async function loadStockFromSheet(opts = {}) {
       // 이 폰에만 있던 수량은 시트로 한 번 올린다 (시트에 이미 있는 품목은 그대로 둔다)
       const localOnly = [];
       const have = new Set();
-      (data.rows || []).forEach(r => { if (r.cell) have.add(String(r.cell).toUpperCase()); });
+      (data.rows || []).forEach(r => { if (r.cell && Number(r.qty) > 0) have.add(String(r.cell).toUpperCase()); });
       (data.extras || []).forEach(r => { if (Number(r.qty) > 0) have.add("n:" + r.group + "|" + r.name); });
       items.forEach(it => {
         const e = stockQtys[it.id];
@@ -1579,6 +1579,15 @@ async function loadStockFromSheet(opts = {}) {
       }
       localStorage.setItem(STOCK_SYNC_FLAG_KEY, "1");
       stockSync.migrated = true;
+    }
+
+    // 시트가 잠깐 비어 보이는 응답이면(재정리 중·일시 오류) 이 폰 값을 지우지 않는다
+    const sheetEmpty = !(data.rows || []).length && !(data.extras || []).length;
+    const stampNow = String(data.updated || "");
+    const localHas = Object.keys(stockQtys).some(k => Number(stockQtys[k] && stockQtys[k].qty) > 0);
+    if (sheetEmpty && localHas && stampNow && stampNow === stockSync.saved) {
+      stockSync.error = "공유 시트가 잠시 비어 보여 이 폰 값을 그대로 뒀어요";
+      return;
     }
 
     // 불러오는 동안 내가 고친 게 있으면 그대로 두고 다음에 다시 맞춘다

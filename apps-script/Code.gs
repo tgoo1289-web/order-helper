@@ -194,15 +194,22 @@ function doGet(e) {
   try {
     var action = (e && e.parameter && e.parameter.action) || '';
     if (action === 'notices' || action === 'list_notices') {
-      return out_({ ok: true, service: 'order-helper', version: 7, notices: readNotices_() });
+      return out_({ ok: true, service: 'order-helper', version: 8, notices: readNotices_() });
     }
     if (action === 'tasks' || action === 'list_tasks' || action === 'getTasks') {
-      return out_({ ok: true, service: 'order-helper', version: 7, tasks: readTasks_() });
+      return out_({ ok: true, service: 'order-helper', version: 8, tasks: readTasks_() });
     }
     if (action === 'stock' || action === 'list_stock' || action === 'getStock') {
-      return out_({ ok: true, service: 'order-helper', version: 7, stock: readStock_() });
+      // 재구성 중인 시트를 반쯤 읽어 가지 않도록 읽기도 락 안에서
+      var stockLock = LockService.getScriptLock();
+      try { stockLock.waitLock(20000); } catch (lockErr) { }
+      try {
+        return out_({ ok: true, service: 'order-helper', version: 8, stock: readStock_() });
+      } finally {
+        try { stockLock.releaseLock(); } catch (relErr) { }
+      }
     }
-    return out_({ ok: true, service: 'order-helper', version: 7 });
+    return out_({ ok: true, service: 'order-helper', version: 8 });
   } catch (err) {
     return out_({ ok: false, error: String(err) });
   }
@@ -669,9 +676,23 @@ function ensureStockLayout_(sh) {
 /* 지금 탭에 적힌 수량·단위·환산·추가 품목을 읽어 두고 → 새 레이아웃으로 다시 그림 */
 function rebuildStockLayout_(sh) {
   var saved = readStockRaw_(sh);
+  /* 값 백업 — 재구성이 중간에 실패해도 되살릴 수 있게 스크립트 속성에 남긴다 */
+  try { PropertiesService.getScriptProperties().setProperty('stock_backup', JSON.stringify(saved)); } catch (e) { }
   buildStockLayout_(sh);
   applyStockRaw_(sh, saved);
   SpreadsheetApp.flush();
+  return saved;
+}
+
+/* 편집기에서 실행: 마지막 재구성 직전에 백업한 값으로 되돌린다 */
+function stockRestoreFromBackup() {
+  var raw = PropertiesService.getScriptProperties().getProperty('stock_backup');
+  if (!raw) return '백업 없음';
+  var saved = JSON.parse(raw);
+  var sh = stockSheet_(false) || stockSheet_(true);
+  applyStockRaw_(sh, saved);
+  SpreadsheetApp.flush();
+  return '백업 복원 완료 · ' + readStock_(sh).count + '건';
 }
 
 /* 어느 판이든 읽히도록: 1행 머리글에서 열 위치를 찾아 값만 뽑는다 */
