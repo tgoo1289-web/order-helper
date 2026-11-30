@@ -19,6 +19,15 @@
  * POST  { action: 'update_task', id, name?, qty?, unit?, checked? }
  * POST  { action: 'delete_task', id }
  * POST  { action: 'reset_tasks' }                → 모든 작업의 체크·작업량만 비움 (목록·단위 유지)
+ *
+ * 재고조사 공유 — '재고조사' 탭 (없으면 자동 생성, 원가툴 2.매출원가표 재고 칸 순서로 121개 품목 고정)
+ * GET   ?action=stock → { ok, version, stock: { rows:[{cell,group,vendor,name,qty,unit}],
+ *                          extras:[{group,vendor,name,qty,unit}], updated, count } }
+ * POST  { action: 'update_stock', cell|group+name, vendor, qty, unit, converted }
+ *   → 원가툴 표의 해당 줄(또는 아래 추가 품목 구역)에 입력수량·입력단위·환산수량을 적는다. qty 0이면 비움.
+ * POST  { action: 'delete_stock', cell|group+name }  → 그 품목 수량 비우기
+ * POST  { action: 'save_stock', rows: [...], mode: 'fill'|'replace' }  → 여러 품목 한꺼번에 (폰에만 있던 수량 첫 업로드)
+ * POST  { action: 'reset_stock' }                → 입력수량·단위·환산수량만 비움 (표는 그대로)
  */
 var TIMEZONE = 'Asia/Seoul';
 var DAYS = ['일', '월', '화', '수', '목', '금', '토'];
@@ -34,16 +43,155 @@ var TASK_SHEET = '작업';
 var TASK_HEADER = ['id', '작업명', '작업량', '단위', '체크', '갱신'];
 var TASK_NAME_MAX = 60;
 
+var STOCK_SHEET = '재고조사';
+var STOCK_HEAD = ['블록/셀', '거래처', '품목명', '입력수량', '입력단위', '원가툴 기준', '환산수량'];
+/* 원가툴 '2.매출원가표' 재고 칸 순서 (M 블록 → U 블록 → AC 블록, 행 순서)
+   [셀, 구분, 거래처, 품목명, 원가툴 기준] */
+var STOCK_BASE = [
+  ['M4', '육류', '태운미트', '항정살', '1kg'],
+  ['M5', '육류', '태운미트', '돈민찌', '1kg'],
+  ['M6', '육류', '금옥축산', '한우대창', '1kg'],
+  ['M7', '육류', '태운미트', '닭정육', '1kg'],
+  ['M8', '육류', '태운미트', '등심', '1kg'],
+  ['M9', '육류', '태운미트', '안심', '1kg'],
+  ['M10', '육류', '태운미트', '삼겹살', '1kg'],
+  ['M12', '청량', '청량', '냉동키위', '1kg'],
+  ['M13', '청량', '청량', '디벨라파스타면', '500g'],
+  ['M14', '청량', '청량', '소고기다시다', '2kg'],
+  ['M15', '청량', '청량', '참기름', '1kg'],
+  ['M16', '청량', '청량', '베트남고추', '1kg'],
+  ['M17', '청량', '청량', '쿠킹크림', '1L'],
+  ['M18', '청량', '청량', '올리브오일', '5L'],
+  ['M19', '청량', '청량', '파마산치즈', '1kg'],
+  ['M23', '청량', '청량', '통깨', '1kg'],
+  ['M24', '청량', '청량', '굵은후추', '400g'],
+  ['M25', '청량', '청량', '생와사비', '700g'],
+  ['M26', '청량', '청량', '돈부리노타래', '1.8L'],
+  ['M27', '청량', '청량', '시치미', '240g'],
+  ['M28', '청량', '청량', '초밥소스', '1.8L'],
+  ['M29', '청량', '청량', '백설탕', '3kg'],
+  ['M30', '청량', '청량', '고춧가루', '1kg'],
+  ['M31', '청량', '청량', '우동다시', '1.8L'],
+  ['M32', '청량', '청량', '치킨부용', '800g'],
+  ['M33', '청량', '청량', '조미유부', '60ea'],
+  ['M34', '청량', '청량', '초생강', '1kg'],
+  ['M35', '청량', '청량', '이온물엿', '8kg'],
+  ['M36', '청량', '청량', '갈아만든배', '1.5L'],
+  ['M37', '청량', '청량', '기꼬만간장', '18L'],
+  ['M38', '청량', '청량', '김밥용우엉', '1kg'],
+  ['M39', '청량', '청량', '꽃소금', '3kg'],
+  ['M40', '청량', '청량', '빵가루', '2kg'],
+  ['M41', '청량', '청량', '두반장', '2.4kg'],
+  ['M42', '청량', '청량', '미림', '1.8L'],
+  ['M43', '청량', '청량', '케찹', '3.3.kg'],
+  ['M44', '청량', '청량', '빙초산', '400ml'],
+  ['M45', '청량', '청량', '생기리다이꽁', '1kg'],
+  ['M46', '청량', '청량', '신화당', '50g'],
+  ['M47', '청량', '청량', '돈까스소스', '2.1L'],
+  ['M48', '청량', '청량', '메기치킨스탁', '1.2kg'],
+  ['M49', '청량', '청량', '캐슈넛', '1kg'],
+  ['M50', '청량', '청량', '파인애플캔', '3kg'],
+  ['M51', '청량', '청량', '환만식초', '1.8L'],
+  ['M52', '청량', '청량', '굴소스파우치', '2kg'],
+  ['M53', '청량', '청량', '슬라이스치즈', '100ea'],
+  ['M54', '청량', '청량', '우스타', '355g'],
+  ['M55', '청량', '청량', '밧타믹스', '20kg'],
+  ['M56', '청량', '청량', 'a1스테이크소스', '283g'],
+  ['M57', '청량', '청량', '식빵', '18ea'],
+  ['M58', '청량', '청량', '가라아게밧타', '1kg'],
+  ['M59', '청량', '청량', '치킨튀김가루', '5kg'],
+  ['M60', '청량', '청량', '홀피클', '2kg'],
+  ['M61', '청량', '청량', '푸로찜', '1kg'],
+  ['M62', '청량', '청량', '순후추', '200g'],
+  ['M63', '청량', '청량', '맛소금', '2kg'],
+  ['M64', '청량', '청량', '마늘종', '4kg'],
+  ['M65', '청량', '청량', '참깨드레싱', '1kg'],
+  ['M66', '청량', '청량', '마요네즈스타우트팩', '3.2kg'],
+  ['M67', '청량', '청량', '3배사과식초', '1.8L'],
+  ['M68', '청량', '청량', '디종머스타드', '900g'],
+  ['M69', '청량', '청량', '토마토홀', '2.4kg'],
+  ['M70', '청량', '청량', '데미그라스', '3kg'],
+  ['M71', '청량', '청량', '앵커버터', '454g'],
+  ['M72', '청량', '청량', '유자청', '2kg'],
+  ['M73', '청량', '청량', '홀그레인머스타드', '820g'],
+  ['M74', '청량', '청량', '미원', '3kg'],
+  ['M75', '청량', '청량', '미소된장', '1kg'],
+  ['U4', '여주농산', '여주농산', '레몬', '1ea'],
+  ['U5', '여주농산', '여주농산', '알밥용김치', '10kg'],
+  ['U6', '여주농산', '여주농산', '마늘', '1kg'],
+  ['U7', '여주농산', '여주농산', '양파', '1kg'],
+  ['U8', '여주농산', '여주농산', '쪽파', '1kg'],
+  ['U9', '여주농산', '여주농산', '대파', '1kg'],
+  ['U10', '여주농산', '여주농산', '숙주', '4kg'],
+  ['U11', '여주농산', '여주농산', '오크리프', '2kg'],
+  ['U12', '여주농산', '여주농산', '청양고추', '1kg'],
+  ['U13', '여주농산', '여주농산', '청오이', '10kg'],
+  ['U14', '여주농산', '여주농산', '특란', '30ea'],
+  ['U15', '여주농산', '여주농산', '쌀', '20kg'],
+  ['U16', '여주농산', '여주농산', '무', '20kg'],
+  ['U17', '여주농산', '여주농산', '양배추', '2kg'],
+  ['U18', '여주농산', '여주농산', '방울토마토', '1kg'],
+  ['U19', '여주농산', '여주농산', '깻잎', '1'],
+  ['U24', '수산', 'osk수산', '노바시새우', '20ea'],
+  ['U25', '수산', 'osk수산', '김밥용김', '50ea'],
+  ['U26', '수산', 'osk수산', '눈다랑어참블럭', '1kg'],
+  ['U27', '수산', 'osk수산', '빵가루새우', '20ea'],
+  ['U28', '수산', '제이유수산', '붕장어', '20kg'],
+  ['U35', '소스류', '소스', '초양파', 'kg'],
+  ['U36', '소스류', '소스', '대창소스', 'ml'],
+  ['U37', '소스류', '소스', '지소스', 'ml'],
+  ['U38', '소스류', '소스', '다시마끼', 'ea'],
+  ['U39', '소스류', '소스', '밥소스', 'ml'],
+  ['U40', '소스류', '소스', '코울슬로', 'ml'],
+  ['U41', '소스류', '소스', '카츠소스', 'kg'],
+  ['U42', '소스류', '소스', '크림', 'ml'],
+  ['U43', '소스류', '소스', '장어소스', 'ea'],
+  ['U44', '소스류', '소스', '마제소스', 'kg'],
+  ['U45', '소스류', '소스', '마제고명', 'kg'],
+  ['U46', '소스류', '소스', '김치찌개', 'ml'],
+  ['U47', '소스류', '소스', '피클', 'kg'],
+  ['U48', '소스류', '소스', '쯔유', 'ml'],
+  ['U49', '소스류', '소스', '장국', 'ml'],
+  ['U50', '소스류', '소스', '스탁', 'ml'],
+  ['U51', '소스류', '소스', '유자드레싱', 'g'],
+  ['U52', '소스류', '소스', '마구로소스', 'g'],
+  ['U53', '소스류', '소스', '가라아게물', 'g'],
+  ['AC4', '인터넷발주', '인터넷발주', '후리가케', '500g'],
+  ['AC5', '인터넷발주', '인터넷발주', '감뽀', '1kg'],
+  ['AC6', '인터넷발주', '인터넷발주', '우스구찌', '1.8L'],
+  ['AC7', '인터넷발주', '인터넷발주', '가쓰오부시', '500g'],
+  ['AC20', '주류/음료', '코카콜라', '제로스프라이트', '1ea'],
+  ['AC21', '주류/음료', '코카콜라', '콜라', '1ea'],
+  ['AC22', '주류/음료', '코카콜라', '제로콜라', '1ea'],
+  ['AC23', '주류/음료', '코카콜라', '스프라이트', '1ea'],
+  ['AC24', '주류/음료', '대진주류', '백화수복', '1.8L'],
+  ['AC25', '주류/음료', '대진주류', '오키나와생맥주', '20L'],
+  ['AC26', '주류/음료', '대진주류', '테라', '500ml'],
+  ['AC38', '식용유/김', '식용유', '식용유', '18L'],
+  ['AC39', '식용유/김', '만전김', '생김실채', '100g']
+];
+var STOCK_FIRST_ROW = 2;
+var STOCK_LAST_ROW = STOCK_FIRST_ROW + STOCK_BASE.length - 1;
+var STOCK_EXTRA_BAND_ROW = STOCK_LAST_ROW + 2;
+var STOCK_EXTRA_HEAD_ROW = STOCK_EXTRA_BAND_ROW + 1;
+var STOCK_EXTRA_FIRST_ROW = STOCK_EXTRA_HEAD_ROW + 1;
+var STOCK_EXTRA_LABEL = '📌 원가툴 미포함 추가 품목 (원가툴 2.매출원가표에 없는 품목 — 여기에 따로 모음)';
+var STOCK_EXTRA_HEAD = ['구분', '거래처', '품목명', '입력수량', '입력단위'];
+var STOCK_NOTE_CELL = 'I1';
+
 function doGet(e) {
   try {
     var action = (e && e.parameter && e.parameter.action) || '';
     if (action === 'notices' || action === 'list_notices') {
-      return out_({ ok: true, service: 'order-helper', version: 4, notices: readNotices_() });
+      return out_({ ok: true, service: 'order-helper', version: 5, notices: readNotices_() });
     }
     if (action === 'tasks' || action === 'list_tasks' || action === 'getTasks') {
-      return out_({ ok: true, service: 'order-helper', version: 4, tasks: readTasks_() });
+      return out_({ ok: true, service: 'order-helper', version: 5, tasks: readTasks_() });
     }
-    return out_({ ok: true, service: 'order-helper', version: 4 });
+    if (action === 'stock' || action === 'list_stock' || action === 'getStock') {
+      return out_({ ok: true, service: 'order-helper', version: 5, stock: readStock_() });
+    }
+    return out_({ ok: true, service: 'order-helper', version: 5 });
   } catch (err) {
     return out_({ ok: false, error: String(err) });
   }
@@ -60,6 +208,10 @@ function doPost(e) {
     if (action === 'update_task') return out_(updateTask_(body));
     if (action === 'delete_task') return out_(deleteTask_(body));
     if (action === 'reset_tasks') return out_(resetTasks_(body));
+    if (action === 'update_stock') return out_(updateStock_(body));
+    if (action === 'delete_stock') return out_(deleteStock_(body));
+    if (action === 'save_stock' || action === 'saveStock') return out_(saveStockAll_(body));
+    if (action === 'reset_stock') return out_(resetStock_());
     return out_(saveRows_(body));
   } catch (err) {
     return out_({ ok: false, error: String(err) });
@@ -456,6 +608,328 @@ function resetTasks_(body) {
   }
 }
 
+/* ── 재고조사: 공유 시트 '재고조사' 탭 ─────────────────────────────
+   원가툴 2.매출원가표의 재고 칸(M·U·AC 블록) 순서 그대로 121개 품목을 깔아 두고,
+   앱에서 입력한 수량·단위만 그 줄에 채운다. 원가툴에 없는 품목은 표 아래
+   '원가툴 미포함 추가 품목' 구역에 따로 모은다. */
+
+function stockSheet_(create) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName(STOCK_SHEET);
+  if (sh) {
+    if (create) ensureStockLayout_(sh);
+    return sh;
+  }
+  if (!create) return null;
+  sh = ss.insertSheet(STOCK_SHEET, 0);
+  buildStockLayout_(sh);
+  return sh;
+}
+
+function ensureStockLayout_(sh) {
+  var a1 = String(sh.getRange(1, 1).getValue() == null ? '' : sh.getRange(1, 1).getValue()).trim();
+  if (a1 === STOCK_HEAD[0] && sh.getLastRow() >= STOCK_LAST_ROW) return;
+  if (a1 && a1 !== STOCK_HEAD[0]) return;   // 다른 내용이 있는 탭은 건드리지 않는다
+  buildStockLayout_(sh);
+}
+
+function buildStockLayout_(sh) {
+  sh.clear();
+  sh.setHiddenGridlines(false);
+  var head = sh.getRange(1, 1, 1, 7);
+  head.setValues([STOCK_HEAD])
+    .setFontWeight('bold')
+    .setBackground('#d1d5db')
+    .setHorizontalAlignment('center')
+    .setVerticalAlignment('middle');
+  sh.setRowHeight(1, 30);
+  sh.setFrozenRows(1);
+
+  var widths = [72, 96, 168, 84, 72, 92, 84];
+  for (var c = 0; c < widths.length; c++) sh.setColumnWidth(c + 1, widths[c]);
+  sh.setColumnWidth(9, 210);
+
+  var vals = STOCK_BASE.map(function (r) { return [r[0], r[2], r[3], '', '', r[4], '']; });
+  var body = sh.getRange(STOCK_FIRST_ROW, 1, vals.length, 7);
+  body.setValues(vals);
+  body.setVerticalAlignment('middle');
+  sh.getRange(STOCK_FIRST_ROW, 1, vals.length, 1).setHorizontalAlignment('center');
+  sh.getRange(STOCK_FIRST_ROW, 2, vals.length, 2).setHorizontalAlignment('left');
+  sh.getRange(STOCK_FIRST_ROW, 4, vals.length, 3).setHorizontalAlignment('center');
+  sh.getRange(STOCK_FIRST_ROW, 4, vals.length, 1).setHorizontalAlignment('right');
+  sh.getRange(STOCK_FIRST_ROW, 7, vals.length, 1).setHorizontalAlignment('right');
+  sh.getRange(STOCK_FIRST_ROW, 4, vals.length, 1).setNumberFormat('#,##0.###');
+  sh.getRange(STOCK_FIRST_ROW, 7, vals.length, 1).setNumberFormat('#,##0.###');
+
+  // M · U · AC 블록마다 살짝 다른 바탕색 — 점장님이 블록 경계를 한눈에
+  var start = 0;
+  for (var i = 1; i <= STOCK_BASE.length; i++) {
+    if (i === STOCK_BASE.length || blockLetter_(STOCK_BASE[i][0]) !== blockLetter_(STOCK_BASE[start][0])) {
+      var bg = blockLetter_(STOCK_BASE[start][0]) === 'U' ? '#f4f8fc' : '#ffffff';
+      sh.getRange(STOCK_FIRST_ROW + start, 1, i - start, 7).setBackground(bg);
+      start = i;
+    }
+  }
+
+  sh.getRange(STOCK_FIRST_ROW, 1, vals.length, 7)
+    .setBorder(true, true, true, true, true, true, '#c7cdd4', SpreadsheetApp.BorderStyle.SOLID);
+
+  // 표 오른쪽 안내 (표 밖)
+  sh.getRange(STOCK_NOTE_CELL).setValue('마지막 수정: —')
+    .setFontSize(9).setFontColor('#6b7280');
+  sh.getRange('I3').setValue("셀 = 원가툴 '2.매출원가표'의 재고 칸")
+    .setFontSize(9).setFontColor('#9ca3af');
+  sh.getRange('I4').setValue('환산수량 = 원가툴 기준 단위로 환산한 값')
+    .setFontSize(9).setFontColor('#9ca3af');
+
+  renderStockExtras_(sh, []);
+}
+
+function blockLetter_(cell) {
+  var m = /^([A-Z]+)/.exec(String(cell || '').toUpperCase());
+  return m ? m[1] : '';
+}
+
+var STOCK_CELL_INDEX = null;
+function stockIndexByCell_(cell) {
+  if (!STOCK_CELL_INDEX) {
+    STOCK_CELL_INDEX = {};
+    for (var i = 0; i < STOCK_BASE.length; i++) STOCK_CELL_INDEX[String(STOCK_BASE[i][0]).toUpperCase()] = i;
+  }
+  var v = STOCK_CELL_INDEX[String(cell || '').toUpperCase()];
+  return v === undefined ? -1 : v;
+}
+
+function touchStockNote_(sh, stamp) {
+  sh.getRange(STOCK_NOTE_CELL).setValue('마지막 수정: ' + stamp)
+    .setFontSize(9).setFontColor('#6b7280');
+}
+
+/* 원가툴에 없는 품목 구역 다시 그리기 (표 맨 아래) */
+function renderStockExtras_(sh, extras) {
+  var last = sh.getLastRow();
+  if (last >= STOCK_EXTRA_BAND_ROW) {
+    sh.deleteRows(STOCK_EXTRA_BAND_ROW, last - STOCK_EXTRA_BAND_ROW + 1);
+  }
+  var band = sh.getRange(STOCK_EXTRA_BAND_ROW, 1, 1, 7);
+  band.breakApart();
+  band.merge()
+    .setValue(STOCK_EXTRA_LABEL)
+    .setBackground('#fde68a')
+    .setFontWeight('bold')
+    .setHorizontalAlignment('left')
+    .setVerticalAlignment('middle');
+  sh.setRowHeight(STOCK_EXTRA_BAND_ROW, 26);
+
+  sh.getRange(STOCK_EXTRA_HEAD_ROW, 1, 1, 5)
+    .setValues([STOCK_EXTRA_HEAD])
+    .setFontWeight('bold')
+    .setBackground('#f3f4f6')
+    .setHorizontalAlignment('center');
+
+  if (!extras || !extras.length) return;
+  var vals = extras.map(function (e) {
+    return [e.group || '', e.vendor || e.group || '', e.name || '', e.qty || '', e.unit || ''];
+  });
+  var rng = sh.getRange(STOCK_EXTRA_FIRST_ROW, 1, vals.length, 5);
+  rng.setValues(vals);
+  rng.setVerticalAlignment('middle');
+  sh.getRange(STOCK_EXTRA_FIRST_ROW, 3, vals.length, 1).setHorizontalAlignment('left');
+  sh.getRange(STOCK_EXTRA_FIRST_ROW, 4, vals.length, 1).setNumberFormat('#,##0.###');
+  rng.setBorder(true, true, true, true, true, true, '#c7cdd4', SpreadsheetApp.BorderStyle.SOLID);
+}
+
+function readStockExtras_(sh) {
+  var last = sh.getLastRow();
+  if (last < STOCK_EXTRA_FIRST_ROW) return [];
+  var vals = sh.getRange(STOCK_EXTRA_FIRST_ROW, 1, last - STOCK_EXTRA_FIRST_ROW + 1, 5).getValues();
+  var out = [];
+  for (var i = 0; i < vals.length; i++) {
+    var name = String(vals[i][2] == null ? '' : vals[i][2]).trim();
+    if (!name) continue;
+    var qty = Number(vals[i][3]);
+    out.push({
+      group: String(vals[i][0] == null ? '' : vals[i][0]).trim(),
+      vendor: String(vals[i][1] == null ? '' : vals[i][1]).trim(),
+      name: name,
+      qty: isFinite(qty) ? qty : 0,
+      unit: String(vals[i][4] == null ? '' : vals[i][4]).trim()
+    });
+  }
+  return out;
+}
+
+/* 시트 → { rows:[{cell,group,vendor,name,qty,unit}], extras:[...], updated, count } */
+function readStock_(sh) {
+  sh = sh || stockSheet_(false);
+  if (!sh) return { rows: [], extras: [], updated: '', count: 0 };
+  var rows = [];
+  var vals = sh.getRange(STOCK_FIRST_ROW, 1, STOCK_BASE.length, 7).getValues();
+  for (var i = 0; i < vals.length; i++) {
+    var qty = Number(vals[i][3]);
+    if (!isFinite(qty) || qty <= 0) continue;
+    var b = STOCK_BASE[i];
+    rows.push({
+      cell: b[0], group: b[1], vendor: b[2], name: b[3],
+      qty: qty, unit: String(vals[i][4] == null ? '' : vals[i][4]).trim()
+    });
+  }
+  var extras = readStockExtras_(sh).filter(function (e) { return e.qty > 0; });
+  var note = String(sh.getRange(STOCK_NOTE_CELL).getValue() == null ? '' : sh.getRange(STOCK_NOTE_CELL).getValue());
+  return {
+    rows: rows,
+    extras: extras,
+    updated: note.replace(/^마지막 수정:\s*/, '').trim(),
+    count: rows.length + extras.length
+  };
+}
+
+/* 품목 한 건 반영 — 셀이 있으면 원가툴 표 줄, 없으면 아래 '추가 품목' 구역 */
+function applyStockUpdate_(sh, r, stamp) {
+  var qty = Number(r && r.qty);
+  if (!isFinite(qty) || qty < 0) qty = 0;
+  var unit = String(r && r.unit != null ? r.unit : '').trim();
+  var cell = String(r && r.cell != null ? r.cell : '').trim().toUpperCase();
+
+  if (cell) {
+    var idx = stockIndexByCell_(cell);
+    if (idx < 0) return { ok: false, error: '원가툴 셀 없음: ' + cell };
+    var row = STOCK_FIRST_ROW + idx;
+    if (qty <= 0) {
+      sh.getRange(row, 4, 1, 2).clearContent();
+      sh.getRange(row, 7).clearContent();
+    } else {
+      var conv = Number(r && r.converted);
+      if (!isFinite(conv)) conv = qty;
+      sh.getRange(row, 4).setValue(qty);
+      sh.getRange(row, 5).setValue(unit);
+      sh.getRange(row, 7).setValue(conv);
+    }
+    touchStockNote_(sh, stamp);
+    return { ok: true, cell: cell, qty: qty, unit: unit, removed: qty <= 0 };
+  }
+
+  var name = String(r && r.name != null ? r.name : '').trim();
+  if (!name) return { ok: false, error: '품목명 없음' };
+  var group = String(r && r.group != null ? r.group : '').trim();
+  var extras = readStockExtras_(sh);
+  var hit = -1;
+  for (var i = 0; i < extras.length; i++) {
+    if (extras[i].name === name && (!group || extras[i].group === group)) { hit = i; break; }
+  }
+  if (qty <= 0) {
+    if (hit >= 0) extras.splice(hit, 1);
+  } else if (hit >= 0) {
+    extras[hit].qty = qty;
+    extras[hit].unit = unit;
+    if (group) extras[hit].group = group;
+    if (r && r.vendor) extras[hit].vendor = String(r.vendor);
+  } else {
+    extras.push({
+      group: group, vendor: String((r && r.vendor) || group), name: name, qty: qty, unit: unit
+    });
+  }
+  renderStockExtras_(sh, extras);
+  touchStockNote_(sh, stamp);
+  return { ok: true, name: name, group: group, qty: qty, unit: unit, removed: qty <= 0 };
+}
+
+/* 수량·단위 한 건 저장 (앱에서 수량을 넣을 때마다) */
+function updateStock_(body) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var sh = stockSheet_(true);
+    var stamp = formatStamp_(new Date());
+    var res = applyStockUpdate_(sh, body || {}, stamp);
+    SpreadsheetApp.flush();
+    res.updated = stamp;
+    res.count = readStock_(sh).count;
+    return res;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function deleteStock_(body) {
+  var b = body || {};
+  return updateStock_({ cell: b.cell, group: b.group, vendor: b.vendor, name: b.name, qty: 0, unit: '' });
+}
+
+/* 여러 품목 한꺼번에 (폰에만 있던 수량을 처음 한 번 올릴 때 등)
+   mode 'fill' = 시트에 아직 수량이 없는 품목만 채운다 / 'replace' = 넘어온 것만 남긴다 */
+function saveStockAll_(body) {
+  var rows = Array.isArray(body && body.rows) ? body.rows : [];
+  if (!rows.length) return { ok: false, error: 'rows 없음' };
+  var mode = String((body && body.mode) || 'fill');
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var sh = stockSheet_(true);
+    var stamp = formatStamp_(new Date());
+    if (mode === 'replace') {
+      // 넘어오지 않은 칸은 비운다
+      clearStockQuantities_(sh);
+      renderStockExtras_(sh, []);
+    }
+    var have = readStockQtyKeys_(sh);
+    var applied = 0;
+    rows.forEach(function (r) {
+      var cell = String((r && r.cell) || '').trim().toUpperCase();
+      var name = String((r && r.name) || '').trim();
+      if (!cell && !name) return;
+      var key = cell ? ('c:' + cell) : ('n:' + String((r && r.group) || '') + '|' + name);
+      if (mode !== 'replace' && have[key] > 0) return;
+      var res = applyStockUpdate_(sh, r, stamp);
+      if (res && res.ok) {
+        applied++;
+        have[key] = Number((r && r.qty) || 0);
+      }
+    });
+    SpreadsheetApp.flush();
+    return { ok: true, applied: applied, count: readStock_(sh).count, updated: stamp };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function readStockQtyKeys_(sh) {
+  var out = {};
+  var vals = sh.getRange(STOCK_FIRST_ROW, 1, STOCK_BASE.length, 4).getValues();
+  for (var i = 0; i < vals.length; i++) {
+    var cell = String(vals[i][0] == null ? '' : vals[i][0]).trim().toUpperCase();
+    if (!cell) continue;
+    var q = Number(vals[i][3]);
+    out['c:' + cell] = isFinite(q) ? q : 0;
+  }
+  readStockExtras_(sh).forEach(function (e) { out['n:' + e.group + '|' + e.name] = e.qty; });
+  return out;
+}
+
+function clearStockQuantities_(sh) {
+  sh.getRange(STOCK_FIRST_ROW, 4, STOCK_BASE.length, 2).clearContent();
+  sh.getRange(STOCK_FIRST_ROW, 7, STOCK_BASE.length, 1).clearContent();
+}
+
+/* 초기화 — 입력수량·단위·환산수량만 비운다 (표·추가 품목 구역은 그대로) */
+function resetStock_() {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var sh = stockSheet_(true);
+    var stamp = formatStamp_(new Date());
+    var before = readStock_(sh).count;
+    clearStockQuantities_(sh);
+    renderStockExtras_(sh, []);
+    touchStockNote_(sh, stamp);
+    SpreadsheetApp.flush();
+    return { ok: true, cleared: before, count: 0, updated: stamp };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 /* ── 새 날짜 탭: 가장 최근 날짜 탭을 복제하고 수량·단위만 비운다 ── */
 function createDaySheet_(ss, date) {
   var template = pickTemplate_(ss);
@@ -491,7 +965,7 @@ function pickTemplate_(ss) {
   var best = null;
   var bestScore = -1;
   ss.getSheets().forEach(function (s) {
-    if (s.getName() === NOTICE_SHEET || s.getName() === TASK_SHEET) return;
+    if (s.getName() === NOTICE_SHEET || s.getName() === TASK_SHEET || s.getName() === STOCK_SHEET) return;
     var md = monthDay_(s.getName());
     if (!md) return;
     var score = md.m * 100 + md.d;
@@ -500,7 +974,7 @@ function pickTemplate_(ss) {
   if (best) return best;
   var sheets = ss.getSheets();
   for (var i = 0; i < sheets.length; i++) {
-    if (sheets[i].getName() !== NOTICE_SHEET && sheets[i].getName() !== TASK_SHEET) return sheets[i];
+    if (sheets[i].getName() !== NOTICE_SHEET && sheets[i].getName() !== TASK_SHEET && sheets[i].getName() !== STOCK_SHEET) return sheets[i];
   }
   return sheets[0];
 }
