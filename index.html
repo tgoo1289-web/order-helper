@@ -494,6 +494,22 @@
     cursor: pointer;
   }
   .btn-sheet-main:disabled { opacity: 0.6; cursor: default; }
+  /* 원가툴에 없는 추가 품목 모아보기 — 재고조사 모드에서 1개 이상일 때만 보인다 */
+  .btn-stock-extra {
+    display: none;
+    flex: 0 0 auto;
+    height: 46px;
+    padding: 0 10px;
+    border-radius: 12px;
+    border: 1px solid var(--primary);
+    background: var(--primary-weak);
+    color: var(--primary);
+    font-size: 13px;
+    font-weight: 800;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  body.mode-stock .btn-stock-extra.show { display: inline-flex; align-items: center; }
   /* 하단 액션바 버튼만 숨긴다 — 모달 안의 '추가하기'·'복사하기'는 숨기지 않는다 */
   body.mode-stock .bottom-bar .btn-preview,
   body.mode-stock .bottom-bar .btn-group-copy,
@@ -895,6 +911,7 @@
   <button class="btn-reset" id="btnReset">초기화</button>
   <button class="btn-group-copy" id="btnCopyGroup">이 거래처만 복사 (0)</button>
   <button class="btn-copy-all" id="btnCopyAll">카톡 복사 (0)</button>
+  <button class="btn-stock-extra" id="btnStockExtra">추가품목 (0)</button>
   <button class="btn-sheet-main" id="btnSheetMain">📥 원가툴 엑셀 채우기 (0)</button>
 </div>
 <input type="file" id="costToolFile" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden />
@@ -1411,11 +1428,12 @@ function showToast(msg) {
   showToast._t = setTimeout(() => el.classList.remove("show"), 1800);
 }
 
-async function copyText(text) {
+async function copyText(text, toastMsg) {
   if (!text || !text.trim()) { showToast("선택된 품목이 없어요"); return; }
+  const okMsg = toastMsg || "카톡에 붙여넣기 좋게 복사했어요!";
   try {
     await navigator.clipboard.writeText(text);
-    showToast("카톡에 붙여넣기 좋게 복사했어요!");
+    showToast(okMsg);
   } catch {
     const ta = document.createElement("textarea");
     ta.value = text;
@@ -1423,7 +1441,7 @@ async function copyText(text) {
     ta.select();
     document.execCommand("copy");
     ta.remove();
-    showToast("복사 완료!");
+    showToast(toastMsg || "복사 완료!");
   }
   document.getElementById("previewModal").classList.remove("open");
 }
@@ -1746,6 +1764,12 @@ function renderBottom() {
   document.getElementById("btnCopyAll").textContent = `카톡 복사 (${count})`;
   document.getElementById("btnSheetMain").textContent = `📥 원가툴 엑셀 채우기 (${count})`;
 
+  // 재고조사 모드에서 원가툴에 없는 품목이 1개 이상 있을 때만 '추가품목 (N)' 버튼을 보여 준다
+  const extraBtn = document.getElementById("btnStockExtra");
+  const extraCount = isStock() ? stockExtraItems().length : 0;
+  extraBtn.textContent = `추가품목 (${extraCount})`;
+  extraBtn.classList.toggle("show", extraCount > 0);
+
   const groupBtn = document.getElementById("btnCopyGroup");
   const groupCount = activeGroup === "전체" ? 0
     : items.filter(it => it.group === activeGroup && getEntry(it.id).qty > 0).length;
@@ -1860,9 +1884,11 @@ document.getElementById("taskSummary").onclick = () => {
 };
 
 // ── 미리보기 모달 (복사는 모달에서 한 번 더) ──
+let previewKind = "order";   // "order" = 카톡 발주 문구, "stock-extra" = 원가툴 미포함 추가 품목
 function openPreview(filterGroup = null) {
   const txt = buildOrderText(filterGroup);
   if (!txt) { showToast("먼저 수량을 1개 이상 입력해 주세요"); return; }
+  previewKind = "order";
   document.getElementById("previewTitle").textContent =
     filterGroup ? `${filterGroup} 발주 문구` : "카톡 발주 문구";
   document.getElementById("previewText").value = txt;
@@ -1872,8 +1898,55 @@ document.getElementById("closePreview").onclick = () =>
   document.getElementById("previewModal").classList.remove("open");
 document.getElementById("modalCopyBtn").onclick = async () => {
   const txt = document.getElementById("previewText").value;
-  await copyText(txt);
+  await copyText(txt, previewKind === "stock-extra" ? "추가 품목 목록을 복사했어요!" : null);
 };
+
+// ── 원가툴 미포함(추가) 품목 모아보기 ─────────────────────────────
+// 재고조사에서 수량을 넣었는데 원가툴 엑셀에 대응 칸이 없는 품목(예: 새로 추가한 품목)만
+// 거래처별로 묶어 보여 주고 복사할 수 있게 한다.
+function stockExtraItems() {
+  const out = [];
+  items.forEach(it => {
+    const entry = stockQtys[it.id] || {};
+    const q = Number(entry.qty);
+    if (!isFinite(q) || q <= 0) return;
+    if (COST_TOOL_CELLS[it.group + "|" + it.name]) return;
+    out.push({ group: it.group, name: it.name, qty: q, unit: entry.unit || "" });
+  });
+  return out;
+}
+
+function buildStockExtraText(list) {
+  if (!list || !list.length) return "";
+  const groupOrder = GROUPS.filter(g => g !== "전체");
+  const byGroup = {};
+  list.forEach(e => {
+    if (!byGroup[e.group]) byGroup[e.group] = [];
+    byGroup[e.group].push(e);
+  });
+  const groups = Object.keys(byGroup).sort((a, b) => {
+    const ia = groupOrder.indexOf(a), ib = groupOrder.indexOf(b);
+    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+  });
+  return groups.map(g => {
+    const lines = byGroup[g].map(e => {
+      const unit = String(e.unit || "").trim();
+      return `${e.name} ${e.qty}${unit}`;
+    });
+    return `[${g}]\n` + lines.join("\n");
+  }).join("\n\n");
+}
+
+function openStockExtraPreview() {
+  const list = stockExtraItems();
+  if (!list.length) { showToast("원가툴에 없는 추가 품목이 없어요"); return false; }
+  previewKind = "stock-extra";
+  document.getElementById("previewTitle").textContent =
+    `원가툴 미포함 · 추가 품목 (${list.length}개)`;
+  document.getElementById("previewText").value = buildStockExtraText(list);
+  document.getElementById("previewModal").classList.add("open");
+  return true;
+}
 
 // ── 원가툴 엑셀 채우기 (재고조사 모드 전용) ────────────────────────
 // 품목 표기·발주처가 원가툴과 달라도 발주 탭 목록은 그대로 두고,
@@ -1925,6 +1998,8 @@ function openCostToolFile() {
   }
   const { values } = buildCostToolValues(items, stockQtys);
   if (!Object.keys(values).length) {
+    // 원가툴에 넣을 품목은 없는데 추가 품목만 입력한 경우 → 그 목록을 바로 보여 준다
+    if (openStockExtraPreview()) return;
     alert("먼저 재고 수량을 1개 이상 입력해 주세요.");
     return;
   }
@@ -1941,6 +2016,7 @@ async function fillCostToolXlsx(file) {
     const { values, missing } = buildCostToolValues(items, stockQtys);
     const count = Object.keys(values).length;
     if (!count) {
+      if (openStockExtraPreview()) return;
       alert("먼저 재고 수량을 1개 이상 입력해 주세요.");
       return;
     }
@@ -1955,6 +2031,8 @@ async function fillCostToolXlsx(file) {
       "수량을 넣지 않은 품목은 원가툴의 기존 값을 그대로 뒀어요.";
     if (missing.length) msg += `\n\n• 원가툴에 없어서 건너뛴 품목: ${missing.join(", ")}`;
     alert(msg);
+    // 엑셀에 빠진(원가툴에 없는) 추가 품목이 있으면 바로 모아 보여 준다
+    openStockExtraPreview();
   } catch (err) {
     console.error(err);
     const raw = String((err && err.message) || err);
@@ -1971,6 +2049,7 @@ async function fillCostToolXlsx(file) {
 }
 
 document.getElementById("btnSheetMain").onclick = openCostToolFile;
+document.getElementById("btnStockExtra").onclick = () => openStockExtraPreview();
 document.getElementById("costToolFile").onchange = (e) => {
   const file = e.target.files && e.target.files[0];
   e.target.value = "";   // 같은 파일을 다시 골라도 동작하도록 초기화
