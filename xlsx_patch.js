@@ -4,9 +4,11 @@
  * 대상 파일: 'AJL_ ... 브랜드 원가툴.xlsx'
  *   - 1.사입식자재단가  (sheet1) : 절대 건드리지 않음
  *   - 2.매출원가표      (sheet2) : 재고 셀(M/U/AC)의 <v> 값만 삽입/교체
- *   - 3.앱입력내역      (새 시트) : 앱에서 입력한 모든 품목(원가툴 반영 + 미포함)의
+ *   - 3.재고조사(점장님 참고용) (새 시트) : 앱에서 입력한 모든 품목(원가툴 반영 + 미포함)의
  *                                  입력수량·단위·환산수량·적용셀을 표로 정리
  *                                  (이미 있으면 내용만 교체, 중복 생성 없음)
+ *                                  예전 이름 '3.앱입력내역' 시트가 있는 파일은 그 시트를
+ *                                  새 이름으로 바꿔 내용만 갱신한다(시트 중복 없음)
  *
  * 원칙
  *   1) zip 안의 다른 엔트리(시트1, styles, sharedStrings, theme, drawings,
@@ -17,7 +19,7 @@
  *      - 수식이 들어 있는 셀은 절대 덮어쓰지 않고 예외를 던진다
  *      - 쓰기 전에 그 행의 품목명(K/S/AA열)을 읽어 기대값과 대조한다
  *        (다음 달 원가툴에서 행이 밀리면 엉뚱한 칸에 쓰지 않고 중단)
- *   3) 3.앱입력내역 시트는 inlineStr 로만 써서 sharedStrings.xml 을 건드리지 않고,
+ *   3) 3.재고조사(점장님 참고용) 시트는 inlineStr 로만 써서 sharedStrings.xml 을 건드리지 않고,
  *      workbook.xml · workbook.xml.rels · [Content_Types].xml 에만 최소한을 더한다.
  *   4) workbook.xml 에는 calcPr fullCalcOnLoad="1" 한 속성만 추가한다.
  *      → 엑셀이 파일을 열 때 수식 체인(P=M*O, SUMIF, 합계 …)을 다시 계산한다.
@@ -40,7 +42,9 @@ var COST_TOOL_SHEET_PATH = "xl/worksheets/sheet2.xml";
 var COST_TOOL_WORKBOOK_PATH = "xl/workbook.xml";
 var COST_TOOL_WORKBOOK_RELS_PATH = "xl/_rels/workbook.xml.rels";
 var COST_TOOL_CONTENT_TYPES_PATH = "[Content_Types].xml";
-var COST_TOOL_INPUT_SHEET_NAME = "3.앱입력내역";
+var COST_TOOL_INPUT_SHEET_NAME = "3.재고조사(점장님 참고용)";
+/* 예전 이름 — 이 이름의 시트가 있는 파일은 새로 만들지 않고 이름만 바꿔 갱신한다 */
+var COST_TOOL_INPUT_SHEET_LEGACY = ["3.앱입력내역"];
 var COST_TOOL_INPUT_HEADERS = ["구분", "거래처", "품목명", "입력수량", "입력단위", "원가툴기준", "환산수량", "적용셀"];
 var COST_TOOL_INPUT_COLS = ["A", "B", "C", "D", "E", "F", "G", "H"];
 
@@ -128,7 +132,7 @@ function costToolSetCell(xml, ref, value, styleId) {
   return xml.slice(0, m.index) + '<c r="' + ref + '"' + attrs + '><v>' + costToolFormatNumber(value) + "</v></c>" + xml.slice(m.index + m[0].length);
 }
 
-/* 3.앱입력내역 표 서식: 가는 테두리(+머리글 굵게) xf 를 준비한다.
+/* 3.재고조사(점장님 참고용) 표 서식: 가는 테두리(+머리글 굵게) xf 를 준비한다.
    기존 fonts/borders 에 맞는 것이 있으면 재사용하고, 없으면 하나만 더한다. */
 function costToolEnsureThinBorder(xml) {
   var m = /<borders\b([^>]*?)>([\s\S]*?)<\/borders>/.exec(xml);
@@ -297,7 +301,7 @@ function costToolEnsureFracStyle(stylesXml, baseStyleId) {
 }
 
 /* ==========================================================================
- * 3.앱입력내역 시트
+ * 3.재고조사(점장님 참고용) 시트
  * ========================================================================== */
 function costToolEscape(s) {
   return String(s === null || s === undefined ? "" : s)
@@ -406,14 +410,33 @@ function costToolInputSheetXml(rows, styles) {
   return out.join("");
 }
 
-/* 이름으로 시트 태그를 찾는다 */
-function costToolFindSheetTag(wbXml, name) {
+/* 이름으로 시트 태그를 찾는다 → { tag, index, name } (없으면 null) */
+function costToolFindSheet(wbXml, name) {
   var re = /<sheet\b[^>]*\/>/g, m;
   while ((m = re.exec(wbXml))) {
     var nm = /\bname="([^"]*)"/.exec(m[0]);
-    if (nm && costToolUnescape(nm[1]) === name) return m[0];
+    if (nm && costToolUnescape(nm[1]) === name) return { tag: m[0], index: m.index, name: name };
   }
   return null;
+}
+
+function costToolFindSheetTag(wbXml, name) {
+  var hit = costToolFindSheet(wbXml, name);
+  return hit ? hit.tag : null;
+}
+
+/* 시트 이름만 바꾼다. sheetId·r:id·파일 위치는 그대로 두고,
+   definedName 에 남은 옛 이름 참조('3.앱입력내역'!$A$1 같은 형태)도 함께 바꾼다. */
+function costToolRenameSheet(wbXml, from, to) {
+  if (from === to) return wbXml;
+  var hit = costToolFindSheet(wbXml, from);
+  if (!hit) return wbXml;
+  var newTag = hit.tag.replace(/(\bname=")[^"]*(")/, "$1" + costToolEscape(to) + "$2");
+  var xml = wbXml.slice(0, hit.index) + newTag + wbXml.slice(hit.index + hit.tag.length);
+  var quoted = function (s) { return "'" + String(s).replace(/'/g, "''") + "'"; };
+  xml = xml.split(quoted(from)).join(quoted(to));      // '옛이름'!A1 → '새이름'!A1
+  xml = xml.split(from + "!").join(to + "!");          // 따옴표 없이 적힌 참조
+  return xml;
 }
 
 /* rels 에서 Id 로 Relationship 태그를 찾는다 */
@@ -433,7 +456,10 @@ function costToolPartPath(target) {
   return "xl/" + t;
 }
 
-/* 3.앱입력내역 시트를 새로 만들거나 기존 시트 내용을 교체한다.
+/* 3.재고조사(점장님 참고용) 시트를 새로 만들거나 기존 시트 내용을 교체한다.
+   · 새 이름 시트가 이미 있으면 그 시트를 교체
+   · 예전 이름('3.앱입력내역') 시트만 있으면 이름을 바꿔 교체 (중복 생성 없음)
+   · 둘 다 없으면 새로 만든다
    workbook.xml / rels / [Content_Types].xml 은 필요한 최소한만 고친다. */
 async function costToolPutInputSheet(zip, rows, wbXml, styles) {
   var wb = wbXml;
@@ -442,17 +468,24 @@ async function costToolPutInputSheet(zip, rows, wbXml, styles) {
     '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
     '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
 
-  var sheetTag = costToolFindSheetTag(wb, COST_TOOL_INPUT_SHEET_NAME);
+  var found = costToolFindSheet(wb, COST_TOOL_INPUT_SHEET_NAME);
+  for (var a = 0; !found && a < COST_TOOL_INPUT_SHEET_LEGACY.length; a++) {
+    found = costToolFindSheet(wb, COST_TOOL_INPUT_SHEET_LEGACY[a]);
+  }
+  var sheetTag = found ? found.tag : null;
   var sheetPath = null;
 
-  if (sheetTag) {
+  if (sheetTag) {   // 새 이름이 없을 때 찾은 예전 이름 시트는 같은 자리에서 이름만 바꾼다
+    if (found.name !== COST_TOOL_INPUT_SHEET_NAME) {
+      wb = costToolRenameSheet(wb, found.name, COST_TOOL_INPUT_SHEET_NAME);
+    }
     var ridM = /\br:id="([^"]*)"/.exec(sheetTag);
     if (ridM) {
       var relTag = costToolFindRelTag(rels, ridM[1]);
       var tgtM = relTag ? /\bTarget="([^"]*)"/.exec(relTag) : null;
       if (tgtM) sheetPath = costToolPartPath(costToolUnescape(tgtM[1]));
     }
-    if (!sheetPath) throw new Error("3.앱입력내역 시트의 위치를 찾지 못했습니다.");
+    if (!sheetPath) throw new Error("3.재고조사(점장님 참고용) 시트의 위치를 찾지 못했습니다.");
   }
 
   if (!sheetPath) {
@@ -554,7 +587,8 @@ async function patchCostToolXlsx(input, values, options) {
   if (changedCells) zip.file(COST_TOOL_SHEET_PATH, xml, { createFolders: false });
   if (styleDirty) zip.file("xl/styles.xml", stylesXml, { createFolders: false });
 
-  // 3.앱입력내역 시트 (있으면 교체, 없으면 추가) — 표 서식(테두리·머리글 굵게)을 먼저 준비한다
+  // 3.재고조사(점장님 참고용) 시트 (있으면 교체, 예전 이름 시트는 이름 바꿔 교체, 없으면 추가)
+  // — 표 서식(테두리·머리글 굵게)을 먼저 준비한다
   var rows = costToolInputRows(options.inputs);
   var sheet3Styles = null;
   if (rows.length) {

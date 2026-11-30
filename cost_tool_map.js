@@ -152,7 +152,7 @@ function costToolConvertQty(qty, inputUnit, refUnit) {
   return Math.round((inputBase / ref.base) * 1000) / 1000;
 }
 
-/* 앱 입력 내역 → 3.앱입력내역 시트 행 (수량 > 0 인 품목 전부: 원가툴 반영 + 미포함) */
+/* 앱 입력 내역 → 3.재고조사(점장님 참고용) 시트 행 (수량 > 0 인 품목 전부: 원가툴 반영 + 미포함) */
 function buildCostToolInputRows(items, stockQtys) {
   var out = [];
   for (var i = 0; i < items.length; i++) {

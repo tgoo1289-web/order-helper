@@ -2034,7 +2034,7 @@ async function fillCostToolXlsx(file) {
     let msg = "✅ 원가툴 엑셀을 채웠어요.\n\n";
     if (count) msg += `• 넣은 품목: ${count}개\n`;
     if (extra.length) msg += `• 추가 품목(원가툴 미포함): ${extra.length}개\n`;
-    msg += `• 앱 입력 내역: '3.앱입력내역' 시트에 ${inputs.length}개 품목을 정리했어요.\n` +
+    msg += `• 재고조사 내역: '3.재고조사(점장님 참고용)' 시트에 ${inputs.length}개 품목을 정리했어요.\n` +
       `• 저장 파일: ${name}\n\n` +
       "엑셀에서 열면 총액·재고총액이 자동으로 다시 계산돼요.\n" +
       "수량을 넣지 않은 품목은 원가툴의 기존 값을 그대로 뒀어요.";
