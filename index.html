@@ -2003,9 +2003,8 @@ function openCostToolFile() {
     return;
   }
   const { values } = buildCostToolValues(items, stockQtys);
-  if (!Object.keys(values).length) {
-    // 원가툴에 넣을 품목은 없는데 추가 품목만 입력한 경우 → 그 목록을 바로 보여 준다
-    if (openStockExtraPreview()) return;
+  // 원가툴 매핑 품목이 없어도, 원가툴에 없는 추가 품목만 있으면 엑셀 오른쪽(AJ~AM)에 모아 적는다
+  if (!Object.keys(values).length && !stockExtraItems().length) {
     alert("먼저 재고 수량을 1개 이상 입력해 주세요.");
     return;
   }
@@ -2019,26 +2018,25 @@ async function fillCostToolXlsx(file) {
   const label = btn ? btn.textContent : "";
   if (btn) { btn.disabled = true; btn.textContent = "엑셀 채우는 중..."; }
   try {
-    const { values, missing } = buildCostToolValues(items, stockQtys);
+    const { values } = buildCostToolValues(items, stockQtys);
     const count = Object.keys(values).length;
-    if (!count) {
-      if (openStockExtraPreview()) return;
+    const extra = stockExtraItems();   // 원가툴에 없는(새로 추가한) 품목
+    if (!count && !extra.length) {
       alert("먼저 재고 수량을 1개 이상 입력해 주세요.");
       return;
     }
-    const patched = await patchCostToolXlsx(await readFileBuffer(file), values, { forceRecalc: true });
+    const patched = await patchCostToolXlsx(await readFileBuffer(file), values,
+      { forceRecalc: true, extraItems: extra });
     const name = costToolFileName();
     saveXlsxFile(patched, name);
 
-    let msg = "✅ 원가툴 엑셀을 채웠어요.\n\n" +
-      `• 넣은 품목: ${count}개\n` +
-      `• 저장 파일: ${name}\n\n` +
+    let msg = "✅ 원가툴 엑셀을 채웠어요.\n\n";
+    if (count) msg += `• 넣은 품목: ${count}개\n`;
+    if (extra.length) msg += `• 추가 품목(원가툴 미포함): ${extra.length}개 → '2.매출원가표' 오른쪽 AJ~AM열에 따로 모았어요.\n`;
+    msg += `• 저장 파일: ${name}\n\n` +
       "엑셀에서 열면 총액·재고총액이 자동으로 다시 계산돼요.\n" +
       "수량을 넣지 않은 품목은 원가툴의 기존 값을 그대로 뒀어요.";
-    if (missing.length) msg += `\n\n• 원가툴에 없어서 건너뛴 품목: ${missing.join(", ")}`;
     alert(msg);
-    // 엑셀에 빠진(원가툴에 없는) 추가 품목이 있으면 바로 모아 보여 준다
-    openStockExtraPreview();
   } catch (err) {
     console.error(err);
     const raw = String((err && err.message) || err);
